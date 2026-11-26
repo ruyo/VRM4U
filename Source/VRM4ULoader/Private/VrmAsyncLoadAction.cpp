@@ -182,8 +182,8 @@ void FVrmAsyncLoadAction::UpdateOperation(FLatentResponse& Response)
 	auto logFunc = [&](FString str="") {
 		UE_LOG(LogVRM4ULoader, Log, TEXT("AsyncLoad frame=%04d(%02.2lf),  SequenceNo=%02d %s"), FrameCount, FPlatformTime::Seconds()-StartTime, SequenceCount, *str);
 	};
-	auto logTexFunc = [&](int TexCount) {
-		UE_LOG(LogVRM4ULoader, Log, TEXT("AsyncLoad frame=%04d(%02.2lf),  SequenceNo=%02d  TextureCount=%02d"), FrameCount, FPlatformTime::Seconds() - StartTime, SequenceCount, TexCount);
+	auto logTexFunc = [&](int TextureIndex) {
+		UE_LOG(LogVRM4ULoader, Log, TEXT("AsyncLoad frame=%04d(%02.2lf),  SequenceNo=%02d  TextureCount=%02d"), FrameCount, FPlatformTime::Seconds() - StartTime, SequenceCount, TextureIndex);
 	};
 
 	// async file load
