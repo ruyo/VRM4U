@@ -170,6 +170,10 @@ public class VRM4ULoader : ModuleRules
 			string PlatformString = "IOS";
 			PublicAdditionalLibraries.Add(Path.Combine(ThirdPartyPath, "assimp", "lib", PlatformString, "libassimp.a"));
 		}
+		if (Target.Platform.ToString() == "Wasm")
+		{
+			PublicAdditionalLibraries.Add(Path.Combine(ThirdPartyPath, "assimp", "lib", "Wasm", "libassimp.a"));
+		}
 		if (Target.Platform == UnrealTargetPlatform.Mac)
 		{
 			// static lib
