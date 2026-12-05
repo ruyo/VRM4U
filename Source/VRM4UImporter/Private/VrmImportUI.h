@@ -237,6 +237,7 @@ private:
 	UPROPERTY()
 	FImportOptionData data;
 public:
+	void ApplyFileDefaults(const FString& SourceFile);
 	const FImportOptionData *GenerateOptionData();
 
 	UFUNCTION(BlueprintCallable, Category = Miscellaneous)

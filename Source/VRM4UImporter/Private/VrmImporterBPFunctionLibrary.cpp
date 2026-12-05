@@ -3,6 +3,7 @@
 #include "VrmImporterBPFunctionLibrary.h"
 
 #include "VRM4UImporterFactory.h"
+#include "VrmImportUI.h"
 #include "VRM4UImporterLog.h"
 #include "VrmAssetListObject.h"
 
@@ -10,6 +11,18 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
+
+UVrmAssetListObject* UVrmImporterBPFunctionLibrary::ImportVRMFileWithEditorDefaults(
+	const FString& SourceFile,
+	const FString& DestinationPackagePath,
+	EVRMImportMaterialType MaterialType)
+{
+	UVrmImportUI* ImportUI = NewObject<UVrmImportUI>();
+	ImportUI->ApplyFileDefaults(SourceFile);
+	ImportUI->MaterialType = MaterialType;
+	const FImportOptionData Options = *ImportUI->GenerateOptionData();
+	return ImportVRMFileWithOptions(SourceFile, DestinationPackagePath, Options);
+}
 
 UVrmAssetListObject* UVrmImporterBPFunctionLibrary::ImportVRMFileWithOptions(
 	const FString& SourceFile,

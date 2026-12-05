@@ -209,13 +209,7 @@ UObject* UVRM4UImporterFactory::FactoryCreateBinary(UClass* InClass, UObject* In
 
 		// to default
 		{
-			ImportUI->bRemoveRootBoneRotation = true;
-			ImportUI->bRemoveRootBonePosition = false;
-			ImportUI->bVrm10RemoveLocalRotation = false;
-
-			ImportUI->ModelScale = 1.0f;
-			ImportUI->bMergeMaterial = false;
-			ImportUI->bMergePrimitive = false;
+			ImportUI->ApplyFileDefaults(fullFileName);
 			ImportUI->TitleAuthor.Empty();
 			ImportUI->Thumbnail = nullptr;
 
@@ -267,26 +261,6 @@ UObject* UVRM4UImporterFactory::FactoryCreateBinary(UClass* InClass, UObject* In
 				ImportUI->LicenseStringArray = b->LicenseStringArray;
 				refPointerToLic = b;
 			}
-			{
-				const FString Extension = FPaths::GetExtension(fullFileName);
-				if (Extension.ToLower() == TEXT("pmx")) {
-					ImportUI->ModelScale = 0.1f;
-					ImportUI->bMergeMaterial = false;
-					ImportUI->bMergePrimitive = false;
-					ImportUI->bForceTwoSided = true;
-				}
-				if (Extension.ToLower() == TEXT("bvh")) {
-					ImportUI->ModelScale = 0.01f;
-				}
-			}
-#if	UE_VERSION_OLDER_THAN(5,2,0)
-			{
-				ImportUI->bSingleUAssetFile = true;
-			}
-#else
-			// 5.2でも動くが、デフォルトをOFFにする
-#endif
-
 
 #if	UE_VERSION_OLDER_THAN(5,0,0)
 #else

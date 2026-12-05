@@ -6,6 +6,34 @@
 #include "UObject/Object.h"
 #include "Factories/ImportSettings.h"
 #include "VrmConvert.h"
+#include "Misc/Paths.h"
+
+void UVrmImportUI::ApplyFileDefaults(const FString& SourceFile)
+{
+	const UVrmImportUI* Defaults = GetDefault<UVrmImportUI>();
+	bRemoveRootBoneRotation = Defaults->bRemoveRootBoneRotation;
+	bRemoveRootBonePosition = Defaults->bRemoveRootBonePosition;
+	bVrm10RemoveLocalRotation = Defaults->bVrm10RemoveLocalRotation;
+	bMergeMaterial = Defaults->bMergeMaterial;
+	bMergePrimitive = Defaults->bMergePrimitive;
+
+	const FString Extension = FPaths::GetExtension(SourceFile).ToLower();
+	ModelScale = Defaults->ModelScale;
+	bForceTwoSided = Defaults->bForceTwoSided;
+	if (Extension == TEXT("pmx"))
+	{
+		ModelScale = 0.1f;
+		bForceTwoSided = true;
+	}
+	else if (Extension == TEXT("bvh"))
+	{
+		ModelScale = 0.01f;
+	}
+
+#if UE_VERSION_OLDER_THAN(5,2,0)
+	bSingleUAssetFile = true;
+#endif
+}
 
 const FImportOptionData* UVrmImportUI::GenerateOptionData() {
 

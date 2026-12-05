@@ -19,6 +19,13 @@ class VRM4UIMPORTER_API UVrmImporterBPFunctionLibrary : public UBlueprintFunctio
 	GENERATED_BODY()
 
 public:
+	/** Imports without a dialog using the editor defaults for the source file and the selected material type. */
+	UFUNCTION(BlueprintCallable, Category = "VRM4U|Import")
+	static UVrmAssetListObject* ImportVRMFileWithEditorDefaults(
+		const FString& SourceFile,
+		const FString& DestinationPackagePath,
+		EVRMImportMaterialType MaterialType);
+
 	/**
 	 * Imports a VRM4U-supported model or animation file with explicit options without
 	 * displaying the import dialog. VRM, VRMA, GLB, and BVH are supported by default.
