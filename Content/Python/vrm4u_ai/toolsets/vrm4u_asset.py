@@ -21,7 +21,8 @@ def _import_vrm_file_with_editor_defaults(
 @unreal.uclass()
 class VRM4UAssetToolset(unreal.ToolsetDefinition):
     """Imports VRM, VRMA, and other VRM4U-supported model or animation files,
-    and identifies assets that need VRM4U-aware adjustment. VRM4U plugin
+    retargets animation sequences with an IK Retargeter, and identifies
+    assets that need VRM4U-aware adjustment. VRM4U plugin
     settings can also enable PMX/MMD models and all Assimp-supported formats.
     Consult the registered VRM4U workflow guidance before modifying generated
     assets."""
@@ -70,6 +71,102 @@ class VRM4UAssetToolset(unreal.ToolsetDefinition):
             )
 
         return imported_asset
+
+    @toolset_registry.tool_call
+    @staticmethod
+    def retarget_animations(
+        animations: list[unreal.AnimSequence],
+        ik_retargeter: unreal.IKRetargeter,
+        target_mesh: unreal.SkeletalMesh,
+        destination_path: str | None = None,
+        source_mesh: unreal.SkeletalMesh | None = None,
+    ) -> list[unreal.AnimSequence]:
+        """Bakes animation sequences onto a target mesh using an IK Retargeter.
+
+        Args:
+            animations: Source sequences compatible with the source mesh.
+            ik_retargeter: Retargeter configured for the source-to-target direction.
+            target_mesh: Mesh whose proportions and skeleton the output will use.
+            destination_path: Existing Content Browser folder such as /Game/Motions.
+                An empty path uses the target mesh's folder.
+            source_mesh: Mesh used to evaluate the input poses. Defaults to the
+                retargeter's source preview mesh.
+
+        Returns:
+            New, unsaved sequences, one per distinct input. Names include the
+            target mesh name and receive a numeric suffix on collision.
+        """
+        if not animations or any(animation is None for animation in animations):
+            raise ValueError("Supply at least one sequence and no null entries.")
+        if ik_retargeter is None or target_mesh is None:
+            raise ValueError("Supply an IK Retargeter and a target skeletal mesh.")
+        if source_mesh is None:
+            controller = unreal.IKRetargeterController.get_controller(ik_retargeter)
+            source_mesh = controller.get_preview_mesh(unreal.RetargetSourceOrTarget.SOURCE)
+        if source_mesh is None:
+            raise ValueError("Supply source_mesh or set the retargeter's source preview mesh.")
+        source_skeleton = source_mesh.get_editor_property("skeleton")
+        target_skeleton = target_mesh.get_editor_property("skeleton")
+        if source_skeleton is None or target_skeleton is None:
+            raise ValueError("Both meshes must have a skeleton.")
+
+        asset_data = unreal.AssetRegistryHelpers.create_asset_data
+        folder = (destination_path or str(asset_data(target_mesh).package_path)).rstrip("/")
+        editor_assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+        if (
+            not folder.startswith("/")
+            or "." in folder or "\\" in folder or "//" in folder
+            or not editor_assets.does_directory_exist(folder)
+        ):
+            raise ValueError(f"Expected an existing Content Browser folder, got '{folder}'.")
+
+        sources = list(dict.fromkeys(animations))
+        source_assets = []
+        for animation in sources:
+            data = asset_data(animation)
+            if not data.is_valid():
+                raise ValueError(f"Expected a sequence asset, got {animation.get_path_name()}.")
+            skeleton = animation.get_skeleton()
+            if skeleton is None or (
+                skeleton != source_skeleton
+                and skeleton not in source_skeleton.compatible_skeletons
+                and source_skeleton not in skeleton.compatible_skeletons
+            ):
+                raise ValueError(
+                    f"{animation.get_path_name()} is incompatible with "
+                    f"source mesh {source_mesh.get_path_name()}."
+                )
+            source_assets.append(data)
+
+        inputs = unreal.IKRetargetBatchOperationInputs(
+            assets_to_retarget=source_assets,
+            ik_retarget_asset=ik_retargeter,
+            source_mesh=source_mesh,
+            target_mesh=target_mesh,
+            target_path=folder,
+            suffix=f"_{target_mesh.get_name()}",
+            use_source_path=False,
+            include_referenced_assets=False,
+            overwrite_existing_files=False,
+        )
+        results = unreal.IKRetargetBatchOperation.run_batch_retarget(inputs)
+        sequences = [result.get_asset() for result in results]
+        # The engine can return duplicates even if its retarget processor failed
+        # to initialize after clearing their bone tracks.
+        if len(sequences) != len(sources) or any(
+            str(result.package_path).casefold() != folder.casefold()
+            or not isinstance(sequence, unreal.AnimSequence)
+            or sequence in sources
+            or sequence.get_skeleton() != target_skeleton
+            or not unreal.AnimationLibrary.get_animation_track_names(sequence)
+            for result, sequence in zip(results, sequences)
+        ):
+            paths = ", ".join(str(result.package_name) for result in results)
+            raise RuntimeError(
+                f"Retargeting did not produce all requested sequences. Check the "
+                f"IK Retargeter and Output Log. Returned packages: {paths or '(none)'}."
+            )
+        return sequences
 
     @toolset_registry.tool_call
     @staticmethod
