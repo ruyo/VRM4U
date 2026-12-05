@@ -38,7 +38,7 @@ def is_supported() -> bool:
     )
     import_vrm_model = getattr(
         unreal.VrmImporterBPFunctionLibrary,
-        "import_vrm_file_with_options",
+        "import_vrm_file_with_editor_defaults",
         None,
     )
     return callable(asset_lookup) and callable(import_vrm_model)

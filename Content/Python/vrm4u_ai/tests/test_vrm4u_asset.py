@@ -16,7 +16,7 @@ class VRM4UAssetToolsetTestCase(ToolCallTestCase):
 
         with mock.patch.object(
             vrm4u_asset,
-            "_import_vrm_file_with_options",
+            "_import_vrm_file_with_editor_defaults",
             return_value=expected_asset,
         ) as import_model:
             result = VRM4UAssetToolset.import_vrm_model(
@@ -26,8 +26,9 @@ class VRM4UAssetToolsetTestCase(ToolCallTestCase):
             )
 
         self.assertIs(result, expected_asset)
-        options = import_model.call_args.args[2]
-        self.assertEqual(options.material_type, material_type)
+        import_model.assert_called_once_with(
+            "C:/Models/Alicia.vrm", "/Game/Characters/Alicia", material_type
+        )
 
     def test_import_vrm_model_raises_on_empty_source(self):
         material_type = unreal.ImportOptionData().material_type
@@ -56,7 +57,7 @@ class VRM4UAssetToolsetTestCase(ToolCallTestCase):
         material_type = unreal.ImportOptionData().material_type
         with mock.patch.object(
             vrm4u_asset,
-            "_import_vrm_file_with_options",
+            "_import_vrm_file_with_editor_defaults",
             return_value=None,
         ):
             with self.assertToolRaisesRuntimeError() as error:

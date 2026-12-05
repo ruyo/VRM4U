@@ -3,17 +3,17 @@ import unreal
 import toolset_registry
 
 
-def _import_vrm_file_with_options(
+def _import_vrm_file_with_editor_defaults(
     source_file: str,
     destination_package_path: str,
-    options: unreal.ImportOptionData,
+    material_type: unreal.VRMImportMaterialType,
 ) -> unreal.VrmAssetListObject:
     return (
         unreal.VrmImporterBPFunctionLibrary
-        .import_vrm_file_with_options(
+        .import_vrm_file_with_editor_defaults(
             source_file,
             destination_package_path,
-            options,
+            material_type,
         )
     )
 
@@ -34,7 +34,7 @@ class VRM4UAssetToolset(unreal.ToolsetDefinition):
         material_type: unreal.VRMImportMaterialType,
     ) -> unreal.VrmAssetListObject:
         """Imports a VRM4U-supported model or animation file with an explicit
-        material type.
+        material type and the import dialog's defaults for the source format.
 
         VRM, VRMA, GLB, and BVH are supported by default. Additional extensions
         and all Assimp-supported formats, including PMX/MMD models, can be
@@ -58,11 +58,10 @@ class VRM4UAssetToolset(unreal.ToolsetDefinition):
                 "Destination package path must not be empty."
             )
 
-        options = unreal.ImportOptionData(material_type=material_type)
-        imported_asset = _import_vrm_file_with_options(
+        imported_asset = _import_vrm_file_with_editor_defaults(
             source_file,
             destination_package_path,
-            options,
+            material_type,
         )
         if imported_asset is None:
             raise RuntimeError(
