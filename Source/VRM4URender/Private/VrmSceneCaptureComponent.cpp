@@ -7,6 +7,8 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "ScreenPass.h"
+#include "RenderGraphUtils.h"
+#include "RenderUtils.h"
 #include "Kismet/GameplayStatics.h"
 
 #include "VRM4URender.h"
@@ -122,91 +124,73 @@ public:
 				if (ViewWorld->WorldType == EWorldType::EditorPreview) return;
 			}
 		}
-		FRDGTextureRef DstRDGTex = nullptr;
-		FRDGTextureRef SrcRDGTex = nullptr;
-#if UE_VERSION_OLDER_THAN(5,4,0)
-		const bool bUseSubstrateMaterialBuffer = false;
-		const FViewInfo* CaptureViewInfo = nullptr;
-#else
 		const FViewInfo* CaptureViewInfo = InView.bIsViewInfo ? static_cast<const FViewInfo*>(&InView) : nullptr;
-		const bool bUseSubstrateMaterialBuffer =
-			CaptureViewInfo && Substrate::IsSubstrateEnabled() &&
+#if !UE_VERSION_OLDER_THAN(5,4,0)
+		const bool bDecodeSubstrate = CaptureViewInfo && Substrate::IsSubstrateEnabled() &&
+#if !UE_VERSION_OLDER_THAN(5,6,0)
+			!Substrate::IsSubstrateBlendableGBufferEnabled(InView.GetShaderPlatform());
+#else
 			CaptureViewInfo->SubstrateViewData.SceneData &&
 			CaptureViewInfo->SubstrateViewData.SceneData->MaterialTextureArray &&
 			CaptureViewInfo->SubstrateViewData.SceneData->TopLayerTexture;
 #endif
-
-
-
-		if (RT_BaseColor) {
-			if (bUseSubstrateMaterialBuffer)
-			{
-				FVRM4URenderModule::AddSubstrateBaseColorCopyPass(GraphBuilder, *CaptureViewInfo, RT_BaseColor);
-			}
-			else
-			{
-			// base color
-			for (auto &a : RenderTargets.Output) {
-				if (a.GetTexture() == nullptr) continue;
-				FString s = a.GetTexture()->Name;
-				if (s.Contains("BufferC")) {
-					SrcRDGTex = a.GetTexture();
-				}
-			}
-			if (SrcRDGTex) {
-				FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, SrcRDGTex, RT_BaseColor);
-			}
-			}
+		if (bDecodeSubstrate)
+		{
+			if (RT_BaseColor) FVRM4URenderModule::AddSubstrateBaseColorCopyPass(GraphBuilder, *CaptureViewInfo, RT_BaseColor);
+			if (RT_Normal) FVRM4URenderModule::AddSubstrateNormalCopyPass(GraphBuilder, *CaptureViewInfo, RT_Normal);
+			if (RT_MRS) FVRM4URenderModule::AddSubstrateMRSCopyPass(GraphBuilder, *CaptureViewInfo, RT_MRS);
 		}
-
-		if (RT_Normal) {
-			if (bUseSubstrateMaterialBuffer)
+		else
+#endif
+		if (CaptureViewInfo && (RT_BaseColor || RT_Normal || RT_MRS))
+		{
+#if !UE_VERSION_OLDER_THAN(5,8,0)
+			const FSceneTextures& Buffers = CaptureViewInfo->GetSceneTextures();
+			auto CopyGBuffer = [&](FRDGTextureRef Source, UTextureRenderTarget2D* Target)
 			{
-				FVRM4URenderModule::AddSubstrateNormalCopyPass(GraphBuilder, *CaptureViewInfo, RT_Normal);
-			}
-			else
-			{
-			// normal
-			SrcRDGTex = nullptr;
-			for (auto& a : RenderTargets.Output) {
-				if (a.GetTexture() == nullptr) continue;
-				FString s = a.GetTexture()->Name;
-				if (s.Contains("BufferA")) {
-					SrcRDGTex = a.GetTexture();
+				if (!Target || !Source || !HasBeenProduced(Source)) return;
+				auto* Resource = Target->GetRenderTargetResource();
+				if (!Resource || !Resource->GetRenderTargetTexture()) return;
+				FRDGTextureRef Dest = RegisterExternalTexture(GraphBuilder, Resource->GetRenderTargetTexture(), TEXT("VRM4U.CaptureGBuffer"));
+				const FIntRect Rect = CaptureViewInfo->ViewRect;
+				RDG_EVENT_SCOPE(GraphBuilder, "VRM4U.CopyGBuffer %s", Source->Name);
+				const bool bSameLayout = Source->Desc.Format == Dest->Desc.Format && Rect.Size() == Dest->Desc.Extent;
+				const bool bSameEncoding = !EnumHasAnyFlags(Source->Desc.Flags ^ Dest->Desc.Flags, TexCreate_SRGB);
+				if (bSameLayout && (!bSameEncoding || Source->Desc.NumSamples != Dest->Desc.NumSamples))
+				{
+					// This overload always samples. A raw copy between sRGB and linear views would change the color.
+					AddDrawTexturePass(GraphBuilder, *CaptureViewInfo, FScreenPassTexture(Source, Rect),
+						FScreenPassRenderTarget(Dest, ERenderTargetLoadAction::ENoAction));
 				}
-			}
-			if (SrcRDGTex) {
-				FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, SrcRDGTex, RT_Normal);
-			}
-			}
-		}
-
-		if (RT_MRS) {
-			if (bUseSubstrateMaterialBuffer)
-			{
-				FVRM4URenderModule::AddSubstrateMRSCopyPass(GraphBuilder, *CaptureViewInfo, RT_MRS);
-			}
-			else
-			{
-			// metallic / specular / roughness
-			SrcRDGTex = nullptr;
-			for (auto& a : RenderTargets.Output) {
-				if (a.GetTexture() == nullptr) continue;
-				FString s = a.GetTexture()->Name;
-				if (s.Contains("BufferB")) {
-					SrcRDGTex = a.GetTexture();
+				else
+				{
+					// UE uses a hardware copy for matching formats and sizes, and a filtered blit otherwise.
+					AddDrawTexturePass(GraphBuilder, *CaptureViewInfo, Source, Dest, Rect.Min, Rect.Size(),
+						FIntPoint::ZeroValue, Dest->Desc.Extent, TStaticSamplerState<SF_Bilinear>::GetRHI());
 				}
+			};
+			CopyGBuffer(Buffers.GBufferC, RT_BaseColor);
+			CopyGBuffer(Buffers.GBufferA, RT_Normal);
+			CopyGBuffer(Buffers.GBufferB, RT_MRS);
+#else
+			for (const auto& Binding : RenderTargets.Output)
+			{
+				FRDGTextureRef Source = Binding.GetTexture();
+				if (!Source) continue;
+				const FString Name(Source->Name);
+				if (RT_BaseColor && Name.Contains(TEXT("BufferC")))
+					FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, Source, RT_BaseColor);
+				if (RT_Normal && Name.Contains(TEXT("BufferA")))
+					FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, Source, RT_Normal);
+				if (RT_MRS && Name.Contains(TEXT("BufferB")))
+					FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, Source, RT_MRS);
 			}
-			if (SrcRDGTex) {
-				FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, SrcRDGTex, RT_MRS);
-			}
-			}
+#endif
 		}
 
 		if (RT_Depth) {
 			// depth
-			SrcRDGTex = nullptr;
-			SrcRDGTex = RenderTargets.DepthStencil.GetTexture();
+			FRDGTextureRef SrcRDGTex = RenderTargets.DepthStencil.GetTexture();
 			if (SrcRDGTex)
 			{
 				FVRM4URenderModule::AddCopyPass(GraphBuilder, InView.UnconstrainedViewRect, SrcRDGTex, RT_Depth);
