@@ -1,0 +1,98 @@
+#pragma once
+
+// Bilinear box PCF. A 1/3/5-texel kernel covers a 2/4/6-texel footprint.
+float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float2 uv,
+	float compareDepth, bool reversedZ, int quality)
+{
+	int2 center = min(int2(uv * tileSize), tileSize - 1);
+	if (quality <= 1) // Includes metadata from captures made before PCF was added.
+	{
+		float depth = Atlas.Load(int3(tileOrigin + center, 0)).r;
+		if (depth < 0) return -1;
+		return reversedZ ? compareDepth >= depth : compareDepth <= depth;
+	}
+
+	uint width, height;
+	Atlas.GetDimensions(width, height);
+	float2 invAtlasSize = rcp(float2(width, height));
+	int radius = min(quality - 2, 2);
+	int last = 2 * radius + 1;
+	float2 texel = uv * tileSize - 0.5;
+	float2 fraction = frac(texel);
+	int2 first = int2(floor(texel)) - radius;
+	float visibleWeight = 0, validWeight = 0;
+	for (int y = 0; y <= last; y += 2)
+	{
+		for (int x = 0; x <= last; x += 2)
+		{
+			int2 block = first + int2(x, y);
+			float2 gatherUV = (tileOrigin + block + 1) * invAtlasSize;
+			// Gather order -> top-left, top-right, bottom-left, bottom-right.
+			float4 depths = Atlas.GatherRed(GlobalPointClampedSampler, gatherUV).wzxy;
+			int2 lane = center - block;
+			if (all(lane >= 0) && all(lane <= 1) && depths[(lane.x & 1) + 2 * (lane.y & 1)] < 0)
+				return -1; // Unmapped center: try the next coarser projection.
+
+			float2 wx = float2(x == 0 ? 1 - fraction.x : 1, x + 1 == last ? fraction.x : 1);
+			float2 wy = float2(y == 0 ? 1 - fraction.y : 1, y + 1 == last ? fraction.y : 1);
+			int2 bx = block.x + int2(0, 1), by = block.y + int2(0, 1);
+			wx *= (bx >= 0) * (bx < tileSize.x);
+			wy *= (by >= 0) * (by < tileSize.y);
+			float4 weights = wx.xyxy * wy.xxyy * (depths >= 0);
+			float4 lit = reversedZ ? compareDepth >= depths : compareDepth <= depths;
+			visibleWeight += dot(weights, lit);
+			validWeight += dot(weights, float4(1,1,1,1));
+		}
+	}
+	return validWeight > 0 ? saturate(visibleWeight / validWeight) : -1;
+}
+
+// Material Custom node include: /VRM4UShaders/Private/VrmShadowAtlas.ush
+// Both inputs are Texture Objects. Position is absolute world space, bias is in world centimeters.
+float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosition, float Bias)
+{
+	float4 header = Metadata.Load(int3(0, 0, 0));
+	uint count = min((uint)header.x, 64u);
+	float visibility = 1, nextWeight = 0, groupNear = -1, groupVisibility = 1;
+	float groupWeight = 1;
+	bool haveCascade = false;
+	for (uint tile = 0; tile < count; ++tile)
+	{
+		float4 info = Metadata.Load(int3(0, tile, 0));
+		float4 cell = Metadata.Load(int3(1, tile, 0));
+		float4 crop = Metadata.Load(int3(2, tile, 0));
+		float4 originAndQuality = Metadata.Load(int3(7, tile, 0));
+		float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, tile, 0)).xyz;
+		float4 directionAndFade = Metadata.Load(int3(9, tile, 0));
+		float viewDepth = dot(relative, directionAndFade.xyz);
+		bool cascade = info.y == 1;
+		if (cascade && (viewDepth < info.z || viewDepth > info.w)) continue;
+		float4 row0 = Metadata.Load(int3(3,tile,0)), row1 = Metadata.Load(int3(4,tile,0)), row2 = Metadata.Load(int3(5,tile,0));
+		float4 p = relative.x * row0 + relative.y * row1 + relative.z * row2 + Metadata.Load(int3(6,tile,0));
+		if (p.w <= 0) continue;
+		float2 uv = (p.xy / p.w - crop.xy) / crop.zw;
+		if (any(uv < 0) || any(uv >= 1)) continue;
+		float receiver = info.y <= 2 ? 1.0 - p.z : p.z / p.w;
+		if (receiver < 0 || receiver > 1) continue;
+		float3 dz = float3(row0.z, row1.z, row2.z);
+		if (info.y > 2) dz = (dz - receiver * float3(row0.w, row1.w, row2.w)) / p.w;
+		float biasDepth = max(Bias, 0) * length(dz);
+		bool reversedZ = info.y > 2;
+		float lit = VrmFilterShadowTile(Atlas, int2(cell.xy), int2(cell.zw), uv,
+			receiver + (reversedZ ? biasDepth : -biasDepth), reversedZ, int(originAndQuality.w));
+		if (lit < 0) continue;
+		if (!cascade) return lit;
+		if (!haveCascade || info.z != groupNear)
+		{
+			if (haveCascade) visibility = lerp(visibility, groupVisibility, groupWeight);
+			groupWeight = haveCascade ? nextWeight : 1;
+			groupVisibility = 1;
+			groupNear = info.z;
+			nextWeight = saturate((viewDepth - directionAndFade.w) / max(info.w - directionAndFade.w, 0.000001));
+			haveCascade = true;
+		}
+		// Some CSM splits have separate static and movable caster maps.
+		groupVisibility = min(groupVisibility, lit);
+	}
+	return haveCascade ? lerp(visibility, groupVisibility, groupWeight) : 1;
+}

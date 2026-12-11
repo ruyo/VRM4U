@@ -1,0 +1,45 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Shared/VirtualShadowMapDefinitions.h"
+
+float4 Destination;
+float4 SourceRect;
+float4x4 InverseFace;
+Texture2D<float> DepthMap;
+TextureCube<float> DepthCube;
+SamplerState PointSampler;
+Texture2D<uint> PageTable;
+Texture2DArray<uint> PhysicalPool;
+int2 TableOffset;
+int BaseMip;
+int SinglePage;
+
+float CopyDepthPS(float4 Position : SV_Position) : SV_Target0
+{
+	float2 UV = (Position.xy - Destination.xy) / Destination.zw;
+	UV = SourceRect.xy + UV * SourceRect.zw;
+#if SOURCE_MODE == 0
+	uint W, H;
+	DepthMap.GetDimensions(W,H);
+	return DepthMap.Load(int3(uint2(UV * float2(W,H)), 0));
+#elif SOURCE_MODE == 1
+	float4 P = mul(float4(UV * float2(2,-2) + float2(-1,1), 0.5, 1), InverseFace);
+	return DepthCube.SampleLevel(PointSampler, -P.xyz/P.w, 0);
+#else
+	uint2 Texel = min(uint2(UV * VSM_VIRTUAL_MAX_RESOLUTION_XY), uint(VSM_VIRTUAL_MAX_RESOLUTION_XY-1));
+	uint2 Page = SinglePage ? uint2(0,0) : Texel >> (VSM_LOG2_PAGE_SIZE + BaseMip);
+	uint Entry = PageTable.Load(int3(TableOffset + Page, 0));
+	uint Offset = (Entry >> 20) & 63;
+	// A directional parent uses a different projection. The material retries its own atlas tile.
+	if ((Entry & 0x80000000u) == 0 || (SOURCE_MODE == 2 && Offset != 0)) return -1;
+	uint Mip = SinglePage ? VSM_MAX_MIP_LEVELS-1 : (BaseMip + Offset);
+	uint2 Physical = uint2(Entry & 1023, (Entry >> 10) & 1023) * VSM_PAGE_SIZE;
+	Physical += (Texel >> Mip) & VSM_PAGE_SIZE_MASK;
+	return asfloat(PhysicalPool.Load(int4(Physical,0,0)));
+#endif
+}
+
+StructuredBuffer<float4> Rows;
+float4 CopyMetadataPS(float4 Position : SV_Position) : SV_Target0
+{
+	return Rows[uint(Position.y)*10 + uint(Position.x)];
+}

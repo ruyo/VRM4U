@@ -1,5 +1,6 @@
 
 #include "VRM4URender.h"
+#include "VrmShadowAtlas.h"
 #include "CoreMinimal.h"
 #include "VRM4URenderLog.h"
 #include "Interfaces/IPluginManager.h"
@@ -468,6 +469,9 @@ void FVRM4URenderModule::ShutdownModule(){
 }
 
 void FVRM4URenderModule::OnPostOpaque(FPostOpaqueRenderParameters& Parameters) {
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+	VrmShadowAtlas::PostOpaque(Parameters);
+#endif
 
 	if (CaptureList.Num() == 0) return;
 

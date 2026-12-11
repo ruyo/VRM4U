@@ -8,6 +8,16 @@
 //DECLARE_LOG_CATEGORY_EXTERN(LogCineCapture, Log, All);
 
 class FVrmSceneCaptureSceneViewExtension;
+class ULightComponent;
+class UPrimitiveComponent;
+
+UENUM(BlueprintType)
+enum class EVrmShadowLightSelection : uint8
+{
+	AutoDirectional,
+	Component,
+	ComponentTag
+};
 
 /**
 * Scene Capture component that follows the level editor viewport associated
@@ -46,6 +56,42 @@ public:
 	float RenderTargetResolutionDivisorY = 1.f;
 
 public:
+	/** Raw light depth atlas. Use an R32f render target; its dimensions set the atlas resolution. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	TObjectPtr<UTextureRenderTarget2D> RT_ShadowDepth;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	EVrmShadowLightSelection ShadowLightSelection = EVrmShadowLightSelection::AutoDirectional;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow", meta=(EditCondition="ShadowLightSelection == EVrmShadowLightSelection::Component", EditConditionHides))
+	TObjectPtr<ULightComponent> TargetLightComponent;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow", meta=(EditCondition="ShadowLightSelection == EVrmShadowLightSelection::ComponentTag", EditConditionHides))
+	FName ShadowLightTag;
+
+	/** Optional world-space bounds for directional VSM extraction. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	TObjectPtr<UPrimitiveComponent> ShadowBoundsComponent;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow", meta=(ClampMin="1", Units="cm"))
+	float ShadowCaptureDistance = 3000.f;
+
+	/** Game-thread result of resolving the component/tag. GPU availability is encoded in ShadowProjectionData. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category="Capture Settings|Shadow")
+	FString ShadowLightSelectionError;
+
+	/** Optional projection table for this capture. Initialized to 10 x 64 linear RGBA32f. Use a separate target per capture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	TObjectPtr<UTextureRenderTarget2D> RT_ShadowProjectionData;
+
+	/** Projection table used by the last shadow capture: the assigned target or a component-owned transient target. */
+	UPROPERTY(Transient, DuplicateTransient, BlueprintReadOnly, Category="Capture Settings|Shadow")
+	TObjectPtr<UTextureRenderTarget2D> ShadowProjectionData;
+
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+	virtual void UpdateSceneCaptureContents(FSceneInterface* Scene, ISceneRenderBuilder& SceneRenderBuilder) override;
+#endif
+
 	virtual void OnComponentCreated() override;
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
@@ -53,6 +99,9 @@ public:
 	virtual void TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
+	UPROPERTY(Transient, DuplicateTransient)
+	TObjectPtr<UTextureRenderTarget2D> AutoShadowProjectionData;
+
 	void EnsureTextureTargetCreated();
 
 	FDelegateHandle handle;
