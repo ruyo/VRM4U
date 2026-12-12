@@ -53,6 +53,8 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 	RectLight->GetLightComponent()->SetMobility(EComponentMobility::Movable);
 	AActor* Owner = World->SpawnActor<AActor>();
 	auto* Capture = NewObject<UVrmSceneCaptureComponent2D>(Owner);
+	TestTrue(TEXT("Default red channel selects the directional light"), Capture->ShadowMaskR.Source == EVrmShadowMaskSource::AutoDirectional);
+	TestTrue(TEXT("Default green channel selects all local lights"), Capture->ShadowMaskG.Source == EVrmShadowMaskSource::AllLocalLights);
 	Owner->SetRootComponent(Capture);
 	Capture->bCaptureEveryFrame = false;
 	Capture->bCaptureOnMovement = false;
@@ -222,6 +224,179 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 	const FLinearColor Restored = SampleViews();
 	TestTrue(TEXT("Clearing the override restores the original transient target"), Capture->ShadowProjectionData == AutoProjection);
 	TestTrue(TEXT("Restored target receives the current shadow data"), Restored.R > 0.8f && Restored.G > 0.8f);
+	// Mask-only capture: compare one shadowed point light with two co-located lights of equal intensity.
+	Cube->SetActorLocation(FVector(400,0,0));
+	Point->GetLightComponent()->ComponentTags.Add(TEXT("MaskPair"));
+	auto* Fill = World->SpawnActor<APointLight>(Point->GetActorLocation(),Point->GetActorRotation());
+	Fill->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+	Fill->GetLightComponent()->SetCastShadows(false);
+	Fill->GetLightComponent()->ComponentTags.Add(TEXT("MaskPair"));
+	Capture->RT_ShadowDepth = nullptr;
+	Capture->RT_ShadowMask = MakeRT(PF_FloatRGBA);
+	Capture->ShadowMaskR.Source = EVrmShadowMaskSource::Component;
+	Capture->ShadowMaskR.Component = Point->GetLightComponent();
+	Capture->ShadowMaskG.Source = EVrmShadowMaskSource::AllWithComponentTag;
+	Capture->ShadowMaskG.ComponentTag = TEXT("MaskPair");
+	Capture->ShadowMaskB.Source = EVrmShadowMaskSource::ComponentTag;
+	Capture->ShadowMaskB.ComponentTag = TEXT("MaskPair");
+	auto ReadMask = [&]()
+	{
+		World->SendAllEndOfFrameUpdates();
+		Capture->CaptureScene();
+		FlushRenderingCommands();
+		return Read(Capture->RT_ShadowMask);
+	};
+	const auto Mask = ReadMask();
+	int32 Shadowed = 0, Wrong = 0;
+	for (const auto& Value : Mask)
+	{
+		if (Value.R < 0.4f) ++Shadowed;
+		if (FMath::Abs(Value.G - (1.f + Value.R)*0.5f) > 0.015f || Value.B < 0.99f) ++Wrong;
+	}
+	AddInfo(FString::Printf(TEXT("Mask-only point shadow pixels=%d, incorrect RGB=%d"), Shadowed, Wrong));
+	TestTrue(TEXT("Selected point light casts a screen-space shadow"), Shadowed > 0);
+	TestEqual(TEXT("Tag group weights both lights while ambiguous single-tag channel stays white"), Wrong, 0);
+	Fill->GetLightComponent()->ComponentTags.Remove(TEXT("MaskPair"));
+	const auto Updated = ReadMask();
+	TestTrue(TEXT("All three channels track the remaining tag match"), !Updated.IsEmpty() &&
+		!Updated.ContainsByPredicate([](const FLinearColor& V){ return FMath::Abs(V.R-V.G)>0.01f || FMath::Abs(V.R-V.B)>0.01f; }));
+	Capture->ShadowMaskR.Source = EVrmShadowMaskSource::AutoDirectional;
+	Capture->ShadowMaskG.Source = EVrmShadowMaskSource::Component;
+	Capture->ShadowMaskG.Component = Spot->GetLightComponent();
+	Capture->ShadowMaskB.Source = EVrmShadowMaskSource::Component;
+	Capture->ShadowMaskB.Component = RectLight->GetLightComponent();
+	const FVector SideLight(400,-220,180);
+	const FRotator AimAtCube = (Cube->GetActorLocation()-SideLight).Rotation();
+	Spot->SetActorLocationAndRotation(SideLight,AimAtCube);
+	RectLight->SetActorLocationAndRotation(SideLight,AimAtCube);
+	const auto OtherLights = ReadMask();
+	TestTrue(TEXT("Native directional mask has a cast shadow"), OtherLights.ContainsByPredicate([](const FLinearColor& V){return V.R < 0.9f;}));
+	TestTrue(TEXT("Native spot mask has a cast shadow"), OtherLights.ContainsByPredicate([](const FLinearColor& V){return V.G < 0.9f;}));
+	TestTrue(TEXT("Native rect mask has a cast shadow"), OtherLights.ContainsByPredicate([](const FLinearColor& V){return V.B < 0.9f;}));
+	Capture->RT_ShadowDepth = MakeRT(PF_R32_FLOAT);
+	Capture->ShadowMaskR.Source = EVrmShadowMaskSource::CapturedAtlas;
+	const auto AtlasMask = ReadMask();
+	TestTrue(TEXT("Mask can read the existing captured atlas"), AtlasMask.ContainsByPredicate([](const FLinearColor& V){return V.R < 0.9f;}));
+	auto CheckFilterChannels = [&](const TCHAR* Name, FVrmShadowMaskChannel Selection)
+	{
+		Capture->ShadowMaskR = Capture->ShadowMaskG = Capture->ShadowMaskB = Selection;
+		Capture->ShadowMaskR.bPCF = true;
+		Capture->ShadowMaskG.bPCF = false;
+		Capture->ShadowMaskB.bPCF = true;
+		const auto Pixels = ReadMask();
+		int32 FilteredEdges = 0, Mismatches = 0;
+		for (const auto& Pixel : Pixels)
+		{
+			if (Pixel.R > 0.005f && Pixel.R < 0.995f && FMath::Abs(Pixel.R-Pixel.G)>0.005f) ++FilteredEdges;
+			if (FMath::Abs(Pixel.R-Pixel.B)>0.002f) ++Mismatches;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d PCF edge pixels"),Name,FilteredEdges));
+		TestTrue(Name, FilteredEdges > 0 && Mismatches == 0);
+
+		Capture->ShadowMaskR.bPCF = false;
+		Capture->ShadowMaskG.bPCF = true;
+		const auto Swapped = ReadMask();
+		if (!TestEqual(TEXT("Swapped mask size"), Swapped.Num(), Pixels.Num())) return;
+		int32 SwappedDifferences = 0;
+		for (int32 I = 0; I < Pixels.Num(); ++I)
+		{
+			if (FMath::Abs(Swapped[I].R-Pixels[I].G)>0.005f || FMath::Abs(Swapped[I].G-Pixels[I].R)>0.005f) ++SwappedDifferences;
+		}
+		TestEqual(TEXT("Changing the switches exchanges the hard and filtered masks"),SwappedDifferences,0);
+	};
+	const auto AtlasChannel = Capture->ShadowMaskR;
+	const auto SpotChannel = Capture->ShadowMaskG;
+	const auto RectChannel = Capture->ShadowMaskB;
+	CheckFilterChannels(TEXT("Independent captured atlas PCF"), AtlasChannel);
+	CheckFilterChannels(TEXT("Independent spot PCF"), SpotChannel);
+	CheckFilterChannels(TEXT("Independent rect PCF"), RectChannel);
+	FVrmShadowMaskChannel Tagged;
+	Tagged.Source = EVrmShadowMaskSource::AllWithComponentTag;
+	Tagged.ComponentTag = TEXT("MaskPair");
+	CheckFilterChannels(TEXT("Independent tagged point light PCF"), Tagged);
+	// Compare the untagged scene-wide source with the same set selected explicitly by tag.
+	const FName LocalGroup(TEXT("MaskTestLocalLights"));
+	for (auto* LocalLight : {Point->GetLightComponent(), Spot->GetLightComponent(), RectLight->GetLightComponent(), Fill->GetLightComponent()})
+		LocalLight->ComponentTags.Add(LocalGroup);
+	Capture->ShadowMaskR.Source = EVrmShadowMaskSource::AllLocalLights;
+	Capture->ShadowMaskG.Source = EVrmShadowMaskSource::AllWithComponentTag;
+	Capture->ShadowMaskG.ComponentTag = LocalGroup;
+	Capture->ShadowMaskB.Source = EVrmShadowMaskSource::AutoDirectional;
+	Capture->ShadowMaskR.bPCF = Capture->ShadowMaskG.bPCF = true;
+	Capture->ShadowMaskResolutionDivisorX = 2.f;
+	Capture->ShadowMaskResolutionDivisorY = 4.f;
+	const auto LocalPixels = ReadMask();
+	TestEqual(TEXT("Independent mask width"), Capture->RT_ShadowMask->SizeX, 128);
+	TestEqual(TEXT("Independent mask height"), Capture->RT_ShadowMask->SizeY, 64);
+	TestEqual(TEXT("Capture resolution stays at full width"), Capture->TextureTarget->SizeX, 256);
+	TestEqual(TEXT("Atlas resolution stays at full height"), Capture->RT_ShadowDepth->SizeY, 256);
+	TestEqual(TEXT("Mask readback extent"), LocalPixels.Num(), 128*64);
+	TestTrue(TEXT("All local lights match the tagged Point, Spot and Rect set"),
+		!LocalPixels.ContainsByPredicate([](const FLinearColor& P){ return FMath::Abs(P.R-P.G)>0.005f; }));
+	TestTrue(TEXT("Local mask contains shadows distinct from the directional mask"),
+		LocalPixels.ContainsByPredicate([](const FLinearColor& P){ return P.R < 0.95f && FMath::Abs(P.R-P.B)>0.05f; }));
+	for (auto* LocalLight : {Point->GetLightComponent(), Spot->GetLightComponent(), RectLight->GetLightComponent(), Fill->GetLightComponent()})
+		LocalLight->ComponentTags.Remove(LocalGroup);
+	Capture->ShadowMaskG.Source = Capture->ShadowMaskB.Source = EVrmShadowMaskSource::None;
+	const auto UntaggedPixels = ReadMask();
+	if (TestEqual(TEXT("Stable mask extent across captures"), UntaggedPixels.Num(), LocalPixels.Num()))
+	{
+		int32 Mismatched = 0;
+		for (int32 I=0; I<LocalPixels.Num(); ++I)
+			if (FMath::Abs(LocalPixels[I].R-UntaggedPixels[I].R)>0.005f || UntaggedPixels[I].G<0.99f || UntaggedPixels[I].B<0.99f) ++Mismatched;
+		TestEqual(TEXT("All Local Lights works alone and ignores tags"), Mismatched, 0);
+	}
+	Capture->ShadowMaskResolutionDivisorX = 1.f;
+	Capture->ShadowMaskResolutionDivisorY = 1000.f;
+	ReadMask();
+	TestEqual(TEXT("Changing divisor uses the original width"), Capture->RT_ShadowMask->SizeX, 256);
+	TestEqual(TEXT("Mask height is at least one pixel"), Capture->RT_ShadowMask->SizeY, 1);
+
+	// Only the top of the floor fills the view. A low point light lights the whole plane,
+	// even where adjacent shadow texels have substantially different receiver depths.
+	Capture->RT_ShadowDepth = nullptr;
+	Capture->ShadowMaskResolutionDivisorY = 1.f;
+	Capture->ShadowMaskR.Source = EVrmShadowMaskSource::Component;
+	Capture->ShadowMaskR.Component = Point->GetLightComponent();
+	Capture->ShadowMaskR.bPCF = true;
+	Capture->ShadowMaskG = Capture->ShadowMaskR;
+	Capture->ShadowMaskG.bPCF = false;
+	Capture->SetWorldLocationAndRotation(FVector(400,0,150), FRotator(-90,0,0));
+	Point->SetActorLocation(FVector(400,-280,-32));
+	Cube->SetActorLocation(FVector(2000,0,0));
+	const auto FloorMask = ReadMask();
+	if (!TestEqual(TEXT("Point PCF plane readback"), FloorMask.Num(), 256*256)) return false;
+	int32 FalseShadowPixels = 0, DarkPlanePixels = 0;
+	for (int32 Y = 4; Y < 252; ++Y)
+	{
+		for (int32 X = 4; X < 252; ++X)
+		{
+			const FLinearColor& Pixel = FloorMask[Y*256+X];
+			if (Pixel.R < 0.98f) ++DarkPlanePixels;
+			if (Pixel.G > 0.99f && Pixel.R < 0.98f) ++FalseShadowPixels;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Unoccluded plane: %d pixels darkened by point PCF"), FalseShadowPixels));
+	TestEqual(TEXT("Point PCF keeps the unoccluded plane lit"), DarkPlanePixels, 0);
+
+	// Raise the light and seat the caster on the floor. Sample beyond its screen silhouette.
+	Point->SetActorLocation(FVector(400,-280,100));
+	Cube->SetActorLocation(FVector(400,0,-12.5));
+	const auto CastMask = ReadMask();
+	if (!TestEqual(TEXT("Point PCF caster readback"), CastMask.Num(), FloorMask.Num())) return false;
+	int32 UmbraPixels = 0, FilteredEdgePixels = 0;
+	for (int32 Y = 4; Y < 252; ++Y)
+	{
+		for (int32 X = 196; X < 252; ++X)
+		{
+			const FLinearColor& Pixel = CastMask[Y*256+X];
+			if (Pixel.R < 0.02f && Pixel.G < 0.02f) ++UmbraPixels;
+			if (Pixel.R > 0.02f && Pixel.R < 0.98f) ++FilteredEdgePixels;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Point caster on floor: %d umbra, %d PCF edge pixels"), UmbraPixels, FilteredEdgePixels));
+	TestTrue(TEXT("Point light still casts a shadow on the floor"), UmbraPixels > 0);
+	TestTrue(TEXT("Point PCF still filters the cast shadow edge"), FilteredEdgePixels > 0);
 	return true;
 }
 #endif

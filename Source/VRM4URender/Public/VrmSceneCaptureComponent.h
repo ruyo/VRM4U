@@ -19,6 +19,37 @@ enum class EVrmShadowLightSelection : uint8
 	ComponentTag
 };
 
+UENUM(BlueprintType)
+enum class EVrmShadowMaskSource : uint8
+{
+	None,
+	AutoDirectional,
+	Component,
+	ComponentTag,
+	AllWithComponentTag,
+	CapturedAtlas UMETA(Hidden), // Keep existing channel assignments and enum values valid.
+	AllLocalLights
+};
+
+USTRUCT(BlueprintType)
+struct VRM4URENDER_API FVrmShadowMaskChannel
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow")
+	EVrmShadowMaskSource Source = EVrmShadowMaskSource::None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow", meta=(EditCondition="Source == EVrmShadowMaskSource::Component", EditConditionHides))
+	TObjectPtr<ULightComponent> Component;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow", meta=(EditCondition="Source == EVrmShadowMaskSource::ComponentTag || Source == EVrmShadowMaskSource::AllWithComponentTag", EditConditionHides))
+	FName ComponentTag;
+
+	/** Filter this channel at the current UE shadow quality. Disable for a single depth comparison per projection. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow", meta=(DisplayName="PCF"))
+	bool bPCF = true;
+};
+
 /**
 * Scene Capture component that follows the level editor viewport associated
 * with its world or Player 0's game view, and copies GBuffer-derived and
@@ -56,6 +87,27 @@ public:
 	float RenderTargetResolutionDivisorY = 1.f;
 
 public:
+	/** Optional linear RGB visibility mask. Each channel is 1 outside its lights' influence. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	TObjectPtr<UTextureRenderTarget2D> RT_ShadowMask;
+
+	/** Divide the unscaled view width for the RGB shadow mask independently of other outputs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow", meta=(ClampMin="1", UIMin="1", UIMax="10"))
+	float ShadowMaskResolutionDivisorX = 1.f;
+
+	/** Divide the unscaled view height for the RGB shadow mask independently of other outputs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow", meta=(ClampMin="1", UIMin="1", UIMax="10"))
+	float ShadowMaskResolutionDivisorY = 1.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	FVrmShadowMaskChannel ShadowMaskR;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	FVrmShadowMaskChannel ShadowMaskG;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
+	FVrmShadowMaskChannel ShadowMaskB;
+
 	/** Raw light depth atlas. Use an R32f render target; its dimensions set the atlas resolution. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings|Shadow")
 	TObjectPtr<UTextureRenderTarget2D> RT_ShadowDepth;
@@ -103,6 +155,7 @@ private:
 	TObjectPtr<UTextureRenderTarget2D> AutoShadowProjectionData;
 
 	void EnsureTextureTargetCreated();
+	FIntPoint UnscaledViewSize = FIntPoint::ZeroValue;
 
 	FDelegateHandle handle;
 

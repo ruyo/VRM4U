@@ -23,6 +23,12 @@ constexpr int32 MaxTiles = 64;
 
 struct FRequest
 {
+	FTextureRenderTargetResource* Mask = nullptr;
+	TMap<const ULightComponent*, uint8> MaskLights;
+	uint8 AutoChannels = 0;
+	uint8 AllLocalChannels = 0;
+	uint8 AtlasChannels = 0;
+	uint8 PCFChannels = 0;
 	FTextureRenderTargetResource* Depth = nullptr;
 	FTextureRenderTargetResource* Metadata = nullptr;
 	const ULightComponent* LightIdentity = nullptr; // Comparison only on the render thread.
@@ -47,10 +53,17 @@ public:
 	explicit FExtension(const FRequest& InRequest) : Request(InRequest) {}
 	void PreRenderViewFamily_RenderThread(FRDGBuilder& Graph, FSceneViewFamily& Family) override
 	{
-		const auto Depth = RegisterExternalTexture(Graph, Request.Depth->GetRenderTargetTexture(), TEXT("VRM.ShadowDepth"));
-		const auto Meta = RegisterExternalTexture(Graph, Request.Metadata->GetRenderTargetTexture(), TEXT("VRM.ShadowProjections"));
-		AddClearRenderTargetPass(Graph, Depth, FLinearColor(-1,0,0,0));
-		AddClearRenderTargetPass(Graph, Meta, FLinearColor::Black);
+		if (Request.Mask)
+		{
+			AddClearRenderTargetPass(Graph, RegisterExternalTexture(Graph, Request.Mask->GetRenderTargetTexture(), TEXT("VRM.ShadowMask")), FLinearColor::White);
+		}
+		if (Request.Depth)
+		{
+			const auto Depth = RegisterExternalTexture(Graph, Request.Depth->GetRenderTargetTexture(), TEXT("VRM.ShadowDepth"));
+			const auto Meta = RegisterExternalTexture(Graph, Request.Metadata->GetRenderTargetTexture(), TEXT("VRM.ShadowProjections"));
+			AddClearRenderTargetPass(Graph, Depth, FLinearColor(-1,0,0,0));
+			AddClearRenderTargetPass(Graph, Meta, FLinearColor::Black);
+		}
 		Graph.Blackboard.GetOrCreate<FCaptures>().Families.Add(&Family, Request);
 	}
 private:
@@ -151,10 +164,10 @@ static TArray<FVector, TInlineAllocator<8>> GetCropCorners(const FRequest& Reque
 }
 
 static bool GatherVirtual(const FVisibleLightInfo& Visible, const FViewInfo& View, bool bDirectional,
-	const FRequest& Request, TArray<FTile>& Tiles)
+	const FRequest& Request, TArray<FTile>& Tiles, bool bCrop = true)
 {
 	const FVector Origin = View.ViewMatrices.GetViewOrigin();
-	const auto Corners = GetCropCorners(Request, View);
+	const auto Corners = bCrop ? GetCropCorners(Request, View) : TArray<FVector, TInlineAllocator<8>>();
 	auto Append = [&](const FVirtualShadowMapPerLightCacheEntry& Cache, bool bClipmap)
 	{
 		if (Cache.GetVirtualShadowMapId() < 0) return;
@@ -167,7 +180,7 @@ static bool GatherVirtual(const FVisibleLightInfo& Visible, const FViewInfo& Vie
 			Tile.Mip = bClipmap ? 0 : Projection.MinMipLevel;
 			Tile.RelativeToShadow = FTranslationMatrix(Origin + FVector(Projection.PreViewTranslationHigh) +
 				FVector(Projection.PreViewTranslationLow)) * FMatrix(Projection.TranslatedWorldToShadowUVMatrix);
-			if (bClipmap)
+			if (bClipmap && bCrop)
 			{
 				FBox2D UV(ForceInit);
 				for (const FVector& Corner : Corners)
@@ -276,18 +289,10 @@ static FIntPoint TableOffset(const FVirtualShadowMapUniformParameters& UB, const
 	return Base;
 }
 
-void PostOpaque(FPostOpaqueRenderParameters& Parameters)
+static void DrawAtlas(FPostOpaqueRenderParameters& Parameters, const FRequest* Request, int32 Quality)
 {
-	if (!Parameters.View || !Parameters.View->bIsSceneCapture || !Parameters.GraphBuilder) return;
 	FRDGBuilder& Graph = *Parameters.GraphBuilder;
-	const auto* Captures = Graph.Blackboard.Get<FCaptures>();
 	const FViewInfo& View = *Parameters.View;
-	const FRequest* Request = Captures ? Captures->Families.Find(View.Family) : nullptr;
-	if (!Request) return;
-	// With shadows disabled, leave the zero-tile table from PreRenderViewFamily in place.
-	static const auto* ShadowQuality = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.ShadowQuality"));
-	const int32 Quality = FMath::Clamp(ShadowQuality->GetValueOnRenderThread(), 0, 5);
-	if (Quality == 0) return;
 	auto Depth = RegisterExternalTexture(Graph, Request->Depth->GetRenderTargetTexture(), TEXT("VRM.ShadowDepth"));
 	auto Meta = RegisterExternalTexture(Graph, Request->Metadata->GetRenderTargetTexture(), TEXT("VRM.ShadowProjections"));
 	auto* Renderer = static_cast<FSceneRenderer*>(static_cast<FSceneRendererBase*>(View.Family->GetSceneRenderer()));
@@ -371,12 +376,226 @@ void PostOpaque(FPostOpaqueRenderParameters& Parameters)
 	FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("VRM.ShadowProjectionData"), Shader, P,
 		FIntRect(0,0,Columns,Tiles.Num()));
 }
+class FNativeVisibilityPS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNativeVisibilityPS);
+	SHADER_USE_PARAMETER_STRUCT(FNativeVisibilityPS, FGlobalShader);
+	class FSource : SHADER_PERMUTATION_INT("MASK_SOURCE",3);
+	using FPermutationDomain = TShaderPermutationDomain<FSource>;
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters,)
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, ReceiverDepth)
+		SHADER_PARAMETER(FVector4f, ScreenRect)
+		SHADER_PARAMETER(FVector2f, InvOutputSize)
+		SHADER_PARAMETER(FVector3f, ViewDirection)
+		SHADER_PARAMETER(int32, Quality)
+		SHADER_PARAMETER(int32, NumProjections)
+		SHADER_PARAMETER(int32, PointLight)
+		SHADER_PARAMETER(float, CubeDepthRounding)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Projections)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Shadow2D)
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube<float>, ShadowCube)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, PageTable)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray<uint>, PhysicalPool)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FNativeVisibilityPS,"/VRM4UShaders/Private/VrmShadowMask.usf","NativeVisibilityPS",SF_Pixel);
+
+class FMaskAccumulatePS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FMaskAccumulatePS);
+	SHADER_USE_PARAMETER_STRUCT(FMaskAccumulatePS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters,)
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, ReceiverDepth)
+		SHADER_PARAMETER(FVector4f, ScreenRect)
+		SHADER_PARAMETER(FVector2f, InvOutputSize)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, Visibility)
+		SHADER_PARAMETER(FVector3f, Channels)
+		SHADER_PARAMETER(FVector4f, PositionInvRadius)
+		SHADER_PARAMETER(FVector4f, DirectionFalloff)
+		SHADER_PARAMETER(FVector2f, SpotAngles)
+		SHADER_PARAMETER(float, LightLuminance)
+		SHADER_PARAMETER(int32, LightKind)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FMaskAccumulatePS,"/VRM4UShaders/Private/VrmShadowMask.usf","AccumulatePS",SF_Pixel);
+
+class FMaskResolvePS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FMaskResolvePS);
+	SHADER_USE_PARAMETER_STRUCT(FMaskResolvePS,FGlobalShader);
+	class FAtlas : SHADER_PERMUTATION_BOOL("USE_CAPTURE_ATLAS");
+	using FPermutationDomain = TShaderPermutationDomain<FAtlas>;
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters,)
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, ReceiverDepth)
+		SHADER_PARAMETER(FVector4f, ScreenRect)
+		SHADER_PARAMETER(FVector2f, InvOutputSize)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Numerator)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Denominator)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, DepthAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Metadata)
+		SHADER_PARAMETER(FVector3f, AtlasHardChannels)
+		SHADER_PARAMETER(FVector3f, AtlasFilteredChannels)
+		SHADER_PARAMETER(FVector3f, WorldOrigin)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FMaskResolvePS,"/VRM4UShaders/Private/VrmShadowMask.usf","ResolvePS",SF_Pixel);
+
+static FVector3f MaskChannels(uint8 Bits)
+{
+	return FVector3f((Bits & 1) != 0, (Bits & 2) != 0, (Bits & 4) != 0);
+}
+
+static void DrawMask(FPostOpaqueRenderParameters& Params, const FRequest& Request, int32 Quality)
+{
+	FRDGBuilder& Graph = *Params.GraphBuilder;
+	const FViewInfo& View = *Params.View;
+	auto* Renderer = static_cast<FSceneRenderer*>(static_cast<FSceneRendererBase*>(View.Family->GetSceneRenderer()));
+	const int32 ViewIndex = Renderer->Views.IndexOfByPredicate([&View](const FViewInfo& V){ return &V == &View; });
+	if (ViewIndex == INDEX_NONE || !Params.DepthTexture) return;
+	const bool bUseAtlas = Request.AtlasChannels && Request.Depth;
+	if (!bUseAtlas && Request.MaskLights.IsEmpty() && !Request.AutoChannels && !Request.AllLocalChannels) return;
+	auto Output = RegisterExternalTexture(Graph, Request.Mask->GetRenderTargetTexture(), TEXT("VRM.ShadowMask"));
+	const FIntPoint Size = Output->Desc.Extent;
+	const FIntRect Rect(FIntPoint::ZeroValue,Size);
+	const auto* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
+	auto SetupView = [&](auto* P)
+	{
+		P->View = View.ViewUniformBuffer;
+		P->ReceiverDepth = Params.DepthTexture;
+		P->InvOutputSize = FVector2f(1.f / Size.X, 1.f / Size.Y);
+		P->ScreenRect = FVector4f(View.ViewRect.Min.X, View.ViewRect.Min.Y, View.ViewRect.Width(), View.ViewRect.Height());
+	};
+	auto MakeBuffer = [&](EPixelFormat Format, const TCHAR* Name, FClearValueBinding Clear)
+	{
+		auto Tex = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, Format, Clear, TexCreate_ShaderResource | TexCreate_RenderTargetable),Name);
+		AddClearRenderTargetPass(Graph,Tex,Clear.GetClearColor());
+		return Tex;
+	};
+	auto Numerator = MakeBuffer(PF_A32B32G32R32F,TEXT("VRM.MaskWeightedVisibility"),FClearValueBinding::Black);
+	auto Denominator = MakeBuffer(PF_A32B32G32R32F,TEXT("VRM.MaskLightWeights"),FClearValueBinding::Black);
+	const auto* UB = Renderer->VirtualShadowMapArray.IsAllocated() ?
+		Renderer->VirtualShadowMapArray.GetUniformBuffer(ViewIndex)->GetContents() : nullptr;
+	for (auto It = Renderer->Scene->Lights.CreateConstIterator(); It; ++It)
+	{
+		const FLightSceneInfo* Light = It->LightSceneInfo;
+		if (!Light) continue;
+		uint8 Bits = Request.MaskLights.FindRef(Light->Proxy->GetLightComponent());
+		if (Light == Renderer->Scene->SimpleDirectionalLight) Bits |= Request.AutoChannels;
+		const int32 Type = Light->Proxy->GetLightType();
+		if (Type == LightType_Point || Type == LightType_Spot || Type == LightType_Rect)
+			Bits |= Request.AllLocalChannels;
+		if (!Bits || !Renderer->VisibleLightInfos.IsValidIndex(Light->Id)) continue;
+		const auto& Visible = Renderer->VisibleLightInfos[Light->Id];
+		const bool bDirectional = Type == LightType_Directional;
+		TArray<FTile> Tiles;
+		if (!UB || !GatherVirtual(Visible,View,bDirectional,Request,Tiles,false))
+			GatherConventional(Graph,Visible,View,bDirectional,*Light,Tiles);
+
+		// Depth maps may occupy different physical textures; a cube or all VSM levels share one.
+		TMap<FRDGTextureRef,TArray<FVector4f>> Groups;
+		for (const auto& T : Tiles)
+		{
+			auto& Rows = Groups.FindOrAdd(T.Texture);
+			for (int32 Row=0; Row<4; ++Row)
+				Rows.Add(FVector4f(T.RelativeToShadow.M[Row][0],T.RelativeToShadow.M[Row][1],T.RelativeToShadow.M[Row][2],T.RelativeToShadow.M[Row][3]));
+			Rows.Add(T.Source == ESource::Cube ? FVector4f(FVector3f(FVector(Light->Proxy->GetPosition())-View.ViewMatrices.GetViewOrigin()),0) : T.SourceRect);
+			Rows.Add(FVector4f(T.SplitNear,T.SplitFar,T.FadeStart,int32(T.Source)));
+			FIntPoint Offset = T.Texture ? FIntPoint::ZeroValue : TableOffset(*UB,T);
+			Rows.Add(FVector4f(Offset.X,Offset.Y,T.Mip,uint32(T.Id) < VSM_MAX_SINGLE_PAGE_SHADOW_MAPS));
+		}
+		// Channels sharing a light and filter reuse its visibility pass. Only mixed modes need two passes.
+		const uint8 Filtered = Quality > 1 ? Bits & Request.PCFChannels : 0;
+		for (const bool bFiltered : {false, true})
+		{
+			const uint8 ModeChannels = bFiltered ? Filtered : Bits & ~Filtered;
+			if (!ModeChannels) continue;
+			auto Visibility = MakeBuffer(PF_R16F,TEXT("VRM.MaskLightVisibility"),FClearValueBinding::White);
+			for (const auto& Group : Groups)
+			{
+				auto* P = Graph.AllocParameters<FNativeVisibilityPS::FParameters>();
+				SetupView(P);
+				P->NumProjections = Group.Value.Num()/7;
+				P->Projections = Graph.CreateSRV(CreateStructuredBuffer(Graph,TEXT("VRM.MaskProjections"),sizeof(FVector4f),Group.Value.Num(),Group.Value.GetData(),Group.Value.Num()*sizeof(FVector4f)));
+				P->Quality = bFiltered ? Quality : 1;
+				P->PointLight = Type == LightType_Point;
+				P->ViewDirection = FVector3f(View.GetViewDirection());
+				const int32 Mode = !Group.Key ? 2 : Group.Key->Desc.IsTextureCube() ? 1 : 0;
+				if (Mode == 2) { P->PageTable = UB->PageTable; P->PhysicalPool = UB->PhysicalPagePool; }
+				else if (Mode == 1)
+				{
+					P->ShadowCube = Group.Key;
+					const EPixelFormat Format = Group.Key->Desc.Format;
+					P->CubeDepthRounding = bFiltered && Type == LightType_Point && Format == PF_ShadowDepth &&
+						GPixelFormats[Format].BlockBytes == 2 ? 0.5f / 65535.f : 0.f;
+				}
+				else P->Shadow2D = Group.Key;
+				P->RenderTargets[0] = FRenderTargetBinding(Visibility,ERenderTargetLoadAction::ELoad);
+				FNativeVisibilityPS::FPermutationDomain Permutation;
+				Permutation.Set<FNativeVisibilityPS::FSource>(Mode);
+				FPixelShaderUtils::AddFullscreenPass(Graph,ShaderMap,RDG_EVENT_NAME("VRM.NativeShadow"),TShaderMapRef<FNativeVisibilityPS>(ShaderMap,Permutation),P,Rect,
+					TStaticBlendState<CW_RED,BO_Min,BF_One,BF_One>::GetRHI());
+			}
+			FLightRenderParameters LightParams{};
+			Light->Proxy->GetLightShaderParameters(LightParams);
+			auto* P = Graph.AllocParameters<FMaskAccumulatePS::FParameters>();
+			SetupView(P);
+			P->Channels = MaskChannels(ModeChannels);
+			P->Visibility = Visibility;
+			P->LightKind = bDirectional ? 0 : Type == LightType_Spot ? 2 : Type == LightType_Rect ? 3 : 1;
+			P->PositionInvRadius = FVector4f(FVector3f(LightParams.WorldPosition + View.ViewMatrices.GetPreViewTranslation()),LightParams.InvRadius);
+			P->DirectionFalloff = FVector4f(LightParams.Direction,LightParams.FalloffExponent);
+			P->SpotAngles = LightParams.SpotAngles;
+			P->LightLuminance = FMath::Max(LightParams.Color.GetLuminance(),0.f);
+			P->RenderTargets[0] = FRenderTargetBinding(Numerator,ERenderTargetLoadAction::ELoad);
+			P->RenderTargets[1] = FRenderTargetBinding(Denominator,ERenderTargetLoadAction::ELoad);
+			FPixelShaderUtils::AddFullscreenPass(Graph,ShaderMap,RDG_EVENT_NAME("VRM.AccumulateShadow"),TShaderMapRef<FMaskAccumulatePS>(ShaderMap),P,Rect,
+				TStaticBlendState<CW_RGB,BO_Add,BF_One,BF_One,BO_Add,BF_One,BF_Zero,CW_RGB,BO_Add,BF_One,BF_One>::GetRHI());
+		}
+	}
+	auto* P = Graph.AllocParameters<FMaskResolvePS::FParameters>();
+	SetupView(P);
+	P->Numerator = Numerator;
+	P->Denominator = Denominator;
+	P->AtlasHardChannels = MaskChannels(Request.AtlasChannels & ~Request.PCFChannels);
+	P->AtlasFilteredChannels = MaskChannels(Request.AtlasChannels & Request.PCFChannels);
+	P->WorldOrigin = FVector3f(View.ViewMatrices.GetViewOrigin());
+	if (bUseAtlas)
+	{
+		P->DepthAtlas = RegisterExternalTexture(Graph,Request.Depth->GetRenderTargetTexture(),TEXT("VRM.ShadowDepth"));
+		P->Metadata = RegisterExternalTexture(Graph,Request.Metadata->GetRenderTargetTexture(),TEXT("VRM.ShadowProjections"));
+	}
+	P->RenderTargets[0] = FRenderTargetBinding(Output,ERenderTargetLoadAction::ENoAction);
+	FMaskResolvePS::FPermutationDomain Permutation;
+	Permutation.Set<FMaskResolvePS::FAtlas>(bUseAtlas);
+	FPixelShaderUtils::AddFullscreenPass(Graph,ShaderMap,RDG_EVENT_NAME("VRM.ResolveShadowMask"),TShaderMapRef<FMaskResolvePS>(ShaderMap,Permutation),P,Rect);
+}
+void PostOpaque(FPostOpaqueRenderParameters& Parameters)
+{
+	if (!Parameters.View || !Parameters.View->bIsSceneCapture || !Parameters.GraphBuilder) return;
+	FRDGBuilder& Graph = *Parameters.GraphBuilder;
+	const auto* Captures = Graph.Blackboard.Get<FCaptures>();
+	const FViewInfo& View = *Parameters.View;
+	const FRequest* Request = Captures ? Captures->Families.Find(View.Family) : nullptr;
+	if (!Request) return;
+	// With shadows disabled, leave the zero-tile table from PreRenderViewFamily in place.
+	static const auto* ShadowQuality = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.ShadowQuality"));
+	const int32 Quality = FMath::Clamp(ShadowQuality->GetValueOnRenderThread(), 0, 5);
+	if (Quality == 0) return;
+	if (Request->Depth) DrawAtlas(Parameters, Request, Quality);
+	if (Request->Mask) DrawMask(Parameters, *Request, Quality);
+}
 } // namespace VrmShadowAtlas
 
 void UVrmSceneCaptureComponent2D::UpdateSceneCaptureContents(FSceneInterface* Scene, ISceneRenderBuilder& SceneRenderBuilder)
 {
 	using namespace VrmShadowAtlas;
-	if (!RT_ShadowDepth)
+	if (!RT_ShadowDepth && !RT_ShadowMask)
 	{
 		Super::UpdateSceneCaptureContents(Scene, SceneRenderBuilder);
 		return;
@@ -390,26 +609,33 @@ void UVrmSceneCaptureComponent2D::UpdateSceneCaptureContents(FSceneInterface* Sc
 		Super::UpdateSceneCaptureContents(Scene, SceneRenderBuilder);
 		return;
 	}
-	if (!RT_ShadowProjectionData && !AutoShadowProjectionData)
-	{
-		AutoShadowProjectionData = NewObject<UTextureRenderTarget2D>(this, NAME_None, RF_Transient);
-	}
-	ShadowProjectionData = RT_ShadowProjectionData ? RT_ShadowProjectionData : AutoShadowProjectionData;
-	if (ShadowProjectionData->SizeX != Columns || ShadowProjectionData->SizeY != MaxTiles ||
-		ShadowProjectionData->GetFormat() != PF_A32B32G32R32F || ShadowProjectionData->IsSRGB() ||
-		!ShadowProjectionData->GetResource())
-	{
-		ShadowProjectionData->InitCustomFormat(Columns, MaxTiles, PF_A32B32G32R32F, true);
-		ShadowProjectionData->UpdateResourceImmediate(true);
-	}
-	if (RT_ShadowDepth->GetFormat() != PF_R32_FLOAT)
-	{
-		RT_ShadowDepth->InitCustomFormat(RT_ShadowDepth->SizeX, RT_ShadowDepth->SizeY, PF_R32_FLOAT, true);
-		RT_ShadowDepth->UpdateResourceImmediate(true);
-	}
 	FRequest Request;
-	Request.Depth = RT_ShadowDepth->GameThread_GetRenderTargetResource();
-	Request.Metadata = ShadowProjectionData->GameThread_GetRenderTargetResource();
+	if (RT_ShadowDepth)
+	{
+		if (!RT_ShadowProjectionData && !AutoShadowProjectionData)
+		{
+			AutoShadowProjectionData = NewObject<UTextureRenderTarget2D>(this, NAME_None, RF_Transient);
+		}
+		ShadowProjectionData = RT_ShadowProjectionData ? RT_ShadowProjectionData : AutoShadowProjectionData;
+		if (ShadowProjectionData->SizeX != Columns || ShadowProjectionData->SizeY != MaxTiles ||
+			ShadowProjectionData->GetFormat() != PF_A32B32G32R32F || ShadowProjectionData->IsSRGB() ||
+			!ShadowProjectionData->GetResource())
+		{
+			ShadowProjectionData->InitCustomFormat(Columns, MaxTiles, PF_A32B32G32R32F, true);
+			ShadowProjectionData->UpdateResourceImmediate(true);
+		}
+		if (RT_ShadowDepth->GetFormat() != PF_R32_FLOAT)
+		{
+			RT_ShadowDepth->InitCustomFormat(RT_ShadowDepth->SizeX, RT_ShadowDepth->SizeY, PF_R32_FLOAT, true);
+			RT_ShadowDepth->UpdateResourceImmediate(true);
+		}
+		Request.Depth = RT_ShadowDepth->GameThread_GetRenderTargetResource();
+		Request.Metadata = ShadowProjectionData->GameThread_GetRenderTargetResource();
+	}
+	else
+	{
+		ShadowProjectionData = nullptr;
+	}
 	Request.Distance = FMath::Max(1.f, ShadowCaptureDistance);
 	if (IsValid(ShadowBoundsComponent) && ShadowBoundsComponent->GetWorld() == GetWorld())
 	{
@@ -451,6 +677,68 @@ void UVrmSceneCaptureComponent2D::UpdateSceneCaptureContents(FSceneInterface* Sc
 			Request.LightIdentity = nullptr;
 			ShadowLightSelectionError = Matches == 0 ? TEXT("No registered light matches the component tag.") :
 				TEXT("Multiple lights match the component tag.");
+		}
+	}
+	if (RT_ShadowMask)
+	{
+		if (RT_ShadowMask == TextureTarget || RT_ShadowMask == RT_ShadowDepth || RT_ShadowMask == RT_ShadowProjectionData ||
+			RT_ShadowMask == RT_BaseColor || RT_ShadowMask == RT_Normal || RT_ShadowMask == RT_MRS ||
+			RT_ShadowMask == RT_Depth || RT_ShadowMask == RT_CustomDepth || RT_ShadowMask == RT_CustomStencil)
+		{
+			ShadowLightSelectionError = TEXT("Assign a separate render target for the RGB shadow mask.");
+		}
+		else
+		{
+			// Manual captures may run before the first viewport tick.
+			FIntPoint BaseSize = UnscaledViewSize;
+			if (BaseSize.X <= 0 || BaseSize.Y <= 0)
+			{
+				if (TextureTarget) BaseSize = FIntPoint(TextureTarget->SizeX, TextureTarget->SizeY);
+			}
+			FIntPoint MaskSize(RT_ShadowMask->SizeX, RT_ShadowMask->SizeY);
+			if (BaseSize.X > 0 && BaseSize.Y > 0)
+			{
+				MaskSize.X = FMath::Max(1, FMath::FloorToInt(BaseSize.X / FMath::Max(1.f, ShadowMaskResolutionDivisorX)));
+				MaskSize.Y = FMath::Max(1, FMath::FloorToInt(BaseSize.Y / FMath::Max(1.f, ShadowMaskResolutionDivisorY)));
+			}
+			if (RT_ShadowMask->IsSRGB() || (RT_ShadowMask->GetFormat() != PF_B8G8R8A8 &&
+				RT_ShadowMask->GetFormat() != PF_FloatRGBA && RT_ShadowMask->GetFormat() != PF_A32B32G32R32F))
+			{
+				RT_ShadowMask->InitCustomFormat(MaskSize.X, MaskSize.Y, PF_B8G8R8A8, true);
+				RT_ShadowMask->UpdateResourceImmediate(true);
+			}
+			else if (RT_ShadowMask->SizeX != MaskSize.X || RT_ShadowMask->SizeY != MaskSize.Y)
+			{
+				RT_ShadowMask->ResizeTarget(MaskSize.X, MaskSize.Y);
+			}
+			Request.Mask = RT_ShadowMask->GameThread_GetRenderTargetResource();
+			const FVrmShadowMaskChannel* Channels[] = { &ShadowMaskR, &ShadowMaskG, &ShadowMaskB };
+			for (int32 Index = 0; Index < 3; ++Index)
+			{
+				const auto& Channel = *Channels[Index];
+				const uint8 Bit = 1u << Index;
+				if (Channel.bPCF) Request.PCFChannels |= Bit;
+				if (Channel.Source == EVrmShadowMaskSource::AutoDirectional) Request.AutoChannels |= Bit;
+				if (Channel.Source == EVrmShadowMaskSource::AllLocalLights) Request.AllLocalChannels |= Bit;
+				if (Channel.Source == EVrmShadowMaskSource::CapturedAtlas) Request.AtlasChannels |= Bit;
+				if (Channel.Source == EVrmShadowMaskSource::Component && IsValid(Channel.Component) &&
+					Channel.Component->IsRegistered() && Channel.Component->GetWorld() == GetWorld())
+				{
+					Request.MaskLights.FindOrAdd(Channel.Component.Get()) |= Bit;
+				}
+				if ((Channel.Source == EVrmShadowMaskSource::ComponentTag || Channel.Source == EVrmShadowMaskSource::AllWithComponentTag) && !Channel.ComponentTag.IsNone())
+				{
+					TArray<ULightComponent*> Matches;
+					for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+					{
+						TInlineComponentArray<ULightComponent*> Lights(*It);
+						for (auto* Light : Lights)
+							if (Light->IsRegistered() && Light->ComponentHasTag(Channel.ComponentTag)) Matches.Add(Light);
+					}
+					if (Channel.Source == EVrmShadowMaskSource::AllWithComponentTag || Matches.Num() == 1)
+						for (auto* Light : Matches) Request.MaskLights.FindOrAdd(Light) |= Bit;
+				}
+			}
 		}
 	}
 	auto Extension = MakeShared<FExtension, ESPMode::ThreadSafe>(Request);

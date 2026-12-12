@@ -1,0 +1,16 @@
+// Read one texel of an engine VSM through its page table.
+float VrmReadVirtualDepth(Texture2D<uint> PageTable, Texture2DArray<uint> PhysicalPool, float2 UV,
+	int2 TableOffset, int BaseMip, bool SinglePage, bool directional, out uint Mip)
+{
+	Mip = BaseMip;
+	uint2 Texel = min(uint2(UV * VSM_VIRTUAL_MAX_RESOLUTION_XY), uint(VSM_VIRTUAL_MAX_RESOLUTION_XY-1));
+	uint2 Page = SinglePage ? uint2(0,0) : Texel >> (VSM_LOG2_PAGE_SIZE + BaseMip);
+	uint Entry = PageTable.Load(int3(TableOffset + Page, 0));
+	uint Offset = (Entry >> 20) & 63;
+	// A directional parent uses a different projection. The material retries its own atlas tile.
+	if ((Entry & 0x80000000u) == 0 || (directional && Offset != 0)) return -1;
+	Mip = SinglePage ? VSM_MAX_MIP_LEVELS-1 : (BaseMip + Offset);
+	uint2 Physical = uint2(Entry & 1023, (Entry >> 10) & 1023) * VSM_PAGE_SIZE;
+	Physical += (Texel >> Mip) & VSM_PAGE_SIZE_MASK;
+	return asfloat(PhysicalPool.Load(int4(Physical,0,0)));
+}

@@ -1,0 +1,235 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Shared/VirtualShadowMapDefinitions.h"
+#include "VrmVirtualDepth.ush"
+#include "VrmShadowAtlas.ush"
+
+Texture2D<float> ReceiverDepth;
+float4 ScreenRect;
+float2 InvOutputSize;
+
+int2 ScenePixel(float2 pixel)
+{
+	return int2(ScreenRect.xy + min(floor(pixel * InvOutputSize * ScreenRect.zw), ScreenRect.zw - 1));
+}
+
+Texture2D Shadow2D;
+TextureCube<float> ShadowCube;
+Texture2D<uint> PageTable;
+Texture2DArray<uint> PhysicalPool;
+StructuredBuffer<float4> Projections;
+int NumProjections;
+int PointLight;
+float CubeDepthRounding;
+int Quality;
+float3 ViewDirection;
+
+#if MASK_SOURCE == 1 || MASK_SOURCE == 2
+// Use the closer depth on each axis to avoid fitting a plane across a silhouette.
+float3 ReceiverTangent(int2 pixel, int2 step, float z, float3 position)
+{
+	int2 lo = max(pixel - step, int2(ScreenRect.xy));
+	int2 hi = min(pixel + step, int2(ScreenRect.xy + ScreenRect.zw) - 1);
+	float zl = ReceiverDepth.Load(int3(lo, 0)), zh = ReceiverDepth.Load(int3(hi, 0));
+	bool left = any(lo != pixel) && zl > 0;
+	bool right = any(hi != pixel) && zh > 0;
+	if (!left && !right) return 0;
+	bool useLeft = left && (!right || abs(zl-z) < abs(zh-z));
+	int2 neighbor = useLeft ? lo : hi;
+	return SvPositionToTranslatedWorld(float4(neighbor + 0.5, useLeft ? zl : zh, 1)) - position;
+}
+
+float2 ReceiverDepthSlope(float3 normal, float3 gradU, float3 gradV, float3 gradZ)
+{
+	float3 vCrossN = cross(gradV, normal);
+	float det = dot(gradU, vCrossN);
+	if (abs(det) <= 1.e-5 * length(cross(gradU, gradV)) * length(normal)) return 0;
+	return float2(dot(gradZ, vCrossN), dot(gradZ, cross(normal, gradU))) / det;
+}
+
+float VrmFilterNativeDepth(float2 uv, float3 lightVector, float3 cubeStepU, float3 cubeStepV,
+	float4 page, bool directional, float compareDepth, float2 depthSlope)
+{
+#if MASK_SOURCE == 1
+	if (Quality <= 1)
+		return compareDepth >= ShadowCube.SampleLevel(GlobalPointClampedSampler, lightVector, 0);
+
+	uint size, height;
+	ShadowCube.GetDimensions(size,height);
+#else
+	uint mip;
+	float centerDepth = VrmReadVirtualDepth(PageTable,PhysicalPool,uv,int2(page.xy),int(page.z),page.w != 0,directional,mip);
+	if (centerDepth < 0) return -1;
+	if (Quality <= 1) return compareDepth >= centerDepth;
+	uint size = VSM_VIRTUAL_MAX_RESOLUTION_XY >> mip;
+	int2 center = min(int2(uv * size),int(size)-1);
+#endif
+	int radius = min(Quality - 2, 2);
+	int last = radius*2 + 1;
+	float2 texel = uv*size - 0.5;
+	int2 first = int2(floor(texel)) - radius;
+	float2 fraction = frac(texel);
+	float visibleWeight = 0, validWeight = 0;
+	for (int y=0; y<=last; ++y)
+	{
+		for (int x=0; x<=last; ++x)
+		{
+			int2 tap = first + int2(x,y);
+			if (any(tap < 0) || any(tap >= int(size))) continue;
+			float2 tapUV = (tap + 0.5) / size;
+#if MASK_SOURCE == 1
+			float3 cubeRay = lightVector + (tapUV.x - uv.x)*cubeStepU + (tapUV.y - uv.y)*cubeStepV;
+			float depth = ShadowCube.SampleLevel(GlobalPointClampedSampler, cubeRay, 0);
+#else
+			float depth = centerDepth;
+			uint tapMip = mip;
+			if (any(tap != center))
+			{
+				depth = VrmReadVirtualDepth(PageTable,PhysicalPool,tapUV,int2(page.xy),int(page.z),page.w != 0,directional,tapMip);
+			}
+			if (depth < 0) continue;
+			// Neighboring virtual pages can map to different physical resolutions.
+			uint tapSize = VSM_VIRTUAL_MAX_RESOLUTION_XY >> tapMip;
+			tapUV = (floor(tapUV * tapSize) + 0.5) / tapSize;
+#endif
+			float wx = x == 0 ? 1-fraction.x : x == last ? fraction.x : 1;
+			float wy = y == 0 ? 1-fraction.y : y == last ? fraction.y : 1;
+			float weight = wx*wy;
+			float tapDepth = compareDepth + max(0, dot(depthSlope, tapUV - uv));
+
+			visibleWeight += weight*(tapDepth >= depth);
+			validWeight += weight;
+		}
+	}
+	return validWeight > 0 ? saturate(visibleWeight / validWeight) : -1;
+}
+#endif
+
+// Rows per projection: four matrix rows, source rect, split parameters, VSM page parameters.
+float NativeVisibilityPS(float4 position : SV_Position) : SV_Target0
+{
+	int2 pixel = ScenePixel(position.xy);
+	float z = ReceiverDepth.Load(int3(pixel,0));
+	if (z <= 0) return 1;
+	float3 translated = SvPositionToTranslatedWorld(float4(pixel + 0.5,z,1));
+	float3 relative = translated - View.TranslatedWorldCameraOrigin;
+#if MASK_SOURCE == 1 || MASK_SOURCE == 2
+	float3 receiverNormal = 0;
+	if (PointLight && Quality > 1)
+	{
+		receiverNormal = cross(ReceiverTangent(pixel, int2(1,0), z, translated),
+			ReceiverTangent(pixel, int2(0,1), z, translated));
+	}
+#endif
+	float viewDepth = dot(relative, ViewDirection);
+	float visibility = 1;
+	float cascadeStart = -1, groupVisibility = 1, groupWeight = 1, nextWeight = 1;
+	for (int i = 0; i < NumProjections; ++i)
+	{
+		int row = 7*i;
+		float4 split = Projections[row+5];
+		bool cascade = split.w == 1;
+		if (cascade && (viewDepth < split.x || viewDepth > split.y)) continue;
+		float4 rx = Projections[row], ry = Projections[row+1], rz = Projections[row+2];
+		float4 p = relative.x*rx + relative.y*ry + relative.z*rz + Projections[row+3];
+		if (p.w <= 0) continue;
+		float2 uv = p.xy/p.w;
+		if (any(uv < 0) || any(uv >= 1)) continue;
+		bool reversedZ = split.w >= 3;
+		float receiver = reversedZ ? p.z/p.w : 1-p.z;
+		if (receiver < 0 || receiver > 1) continue;
+		float3 dz = float3(rx.z,ry.z,rz.z);
+		if (reversedZ) dz = (dz - receiver*float3(rx.w,ry.w,rz.w))/p.w;
+		float compareDepth = receiver + (reversedZ ? 1 : -1)*length(dz)*0.5;
+		float lit = 1;
+#if MASK_SOURCE == 0
+		uint w,h;
+		Shadow2D.GetDimensions(w,h);
+		float4 rect = Projections[row+4] * float4(w,h,w,h);
+		lit = VrmFilterShadowTile(Shadow2D, int2(round(rect.xy)), int2(round(rect.zw)), uv, compareDepth, false, Quality);
+#else
+		float3 colU = float3(rx.x,ry.x,rz.x), colV = float3(rx.y,ry.y,rz.y);
+		float3 colW = float3(rx.w,ry.w,rz.w);
+		float2 slope = 0;
+		if (PointLight && Quality > 1)
+			slope = ReceiverDepthSlope(receiverNormal, (colU - uv.x*colW)/p.w, (colV - uv.y*colW)/p.w, dz);
+#if MASK_SOURCE == 1
+		// Convert a face-UV offset to a cube direction at constant clip W. UE's ray points toward the light.
+		float3 lightVector = Projections[row+4].xyz - relative;
+		float3 uAxis = cross(colV, colW), vAxis = cross(colW, colU);
+		float scale = -p.w / dot(colU, uAxis);
+		// A D16 sample can round up by half a depth code even on the same plane.
+		lit = VrmFilterNativeDepth(uv, lightVector, uAxis*scale, vAxis*scale, 0, false, compareDepth + CubeDepthRounding, slope);
+#else
+		lit = VrmFilterNativeDepth(uv, 0, 0, 0, Projections[row+6], split.w == 4, compareDepth, slope);
+		if (lit < 0) continue;
+#endif
+#endif
+		if (!cascade) return lit;
+		if (cascadeStart != split.x)
+		{
+			if (cascadeStart >= 0) visibility = lerp(visibility,groupVisibility,groupWeight);
+			groupWeight = nextWeight;
+			groupVisibility = 1;
+			cascadeStart = split.x;
+			nextWeight = saturate((viewDepth-split.z)/max(split.y-split.z,0.000001));
+		}
+		groupVisibility = min(groupVisibility,lit);
+	}
+	return lerp(visibility,groupVisibility,groupWeight);
+}
+
+Texture2D<float> Visibility;
+float3 Channels;
+float4 PositionInvRadius;
+float4 DirectionFalloff;
+float2 SpotAngles;
+float LightLuminance;
+int LightKind;
+
+void AccumulatePS(float4 position : SV_Position, out float4 numerator : SV_Target0, out float4 denominator : SV_Target1)
+{
+	int2 pixel = ScenePixel(position.xy);
+	float z = ReceiverDepth.Load(int3(pixel,0));
+	float weight = z > 0 ? LightLuminance : 0;
+	if (LightKind != 0 && weight > 0)
+	{
+		float3 toLight = PositionInvRadius.xyz - SvPositionToTranslatedWorld(float4(pixel + 0.5,z,1));
+		float dist2 = dot(toLight,toLight);
+		float normalized2 = dist2 * PositionInvRadius.w * PositionInvRadius.w;
+		float fade = saturate(1 - normalized2*normalized2);
+		weight *= DirectionFalloff.w == 0 ? fade*fade/(1+dist2) : pow(saturate(1-normalized2), DirectionFalloff.w);
+		float cone = dot(toLight*rsqrt(max(dist2,0.00001)),DirectionFalloff.xyz);
+		if (LightKind == 2) { float spot = saturate((cone-SpotAngles.x)*SpotAngles.y); weight *= spot*spot; }
+		if (LightKind == 3) weight *= saturate(cone);
+	}
+	denominator = float4(weight*Channels,0);
+	numerator = denominator * Visibility.Load(int3(int2(position.xy),0));
+}
+
+Texture2D<float4> Numerator;
+Texture2D<float4> Denominator;
+Texture2D DepthAtlas;
+Texture2D Metadata;
+float3 AtlasHardChannels;
+float3 AtlasFilteredChannels;
+float3 WorldOrigin;
+
+float4 ResolvePS(float4 position : SV_Position) : SV_Target0
+{
+	int3 at = int3(int2(position.xy),0);
+	float3 w = Denominator.Load(at).rgb;
+	float3 mask = saturate((Numerator.Load(at).rgb + (w == 0)) / (w + (w == 0)));
+#if USE_CAPTURE_ATLAS
+	int2 pixel = ScenePixel(position.xy);
+	float z = ReceiverDepth.Load(int3(pixel,0));
+	if (z > 0)
+	{
+		float3 world = (SvPositionToTranslatedWorld(float4(pixel+0.5,z,1)) - View.TranslatedWorldCameraOrigin) + WorldOrigin;
+		if (any(AtlasHardChannels))
+			mask = lerp(mask,VrmSampleShadowAtlas(DepthAtlas,Metadata,world,0.5,false).xxx,AtlasHardChannels);
+		if (any(AtlasFilteredChannels))
+			mask = lerp(mask,VrmSampleShadowAtlas(DepthAtlas,Metadata,world,0.5,true).xxx,AtlasFilteredChannels);
+	}
+#endif
+	return float4(mask,1);
+}

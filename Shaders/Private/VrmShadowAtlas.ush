@@ -49,7 +49,7 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 
 // Material Custom node include: /VRM4UShaders/Private/VrmShadowAtlas.ush
 // Both inputs are Texture Objects. Position is absolute world space, bias is in world centimeters.
-float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosition, float Bias)
+float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosition, float Bias, bool usePCF)
 {
 	float4 header = Metadata.Load(int3(0, 0, 0));
 	uint count = min((uint)header.x, 64u);
@@ -79,7 +79,7 @@ float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosi
 		float biasDepth = max(Bias, 0) * length(dz);
 		bool reversedZ = info.y > 2;
 		float lit = VrmFilterShadowTile(Atlas, int2(cell.xy), int2(cell.zw), uv,
-			receiver + (reversedZ ? biasDepth : -biasDepth), reversedZ, int(originAndQuality.w));
+			receiver + (reversedZ ? biasDepth : -biasDepth), reversedZ, usePCF ? int(originAndQuality.w) : 1);
 		if (lit < 0) continue;
 		if (!cascade) return lit;
 		if (!haveCascade || info.z != groupNear)
@@ -95,4 +95,9 @@ float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosi
 		groupVisibility = min(groupVisibility, lit);
 	}
 	return haveCascade ? lerp(visibility, groupVisibility, groupWeight) : 1;
+}
+
+float VrmSampleShadowAtlas(Texture2D Atlas, Texture2D Metadata, float3 WorldPosition, float Bias)
+{
+	return VrmSampleShadowAtlas(Atlas, Metadata, WorldPosition, Bias, true);
 }

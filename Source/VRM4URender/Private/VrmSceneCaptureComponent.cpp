@@ -281,6 +281,9 @@ public:
 UVrmSceneCaptureComponent2D::UVrmSceneCaptureComponent2D(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+	ShadowMaskR.Source = EVrmShadowMaskSource::AutoDirectional;
+	ShadowMaskG.Source = EVrmShadowMaskSource::AllLocalLights;
+
 	PrimaryComponentTick.bCanEverTick = true;
 	// ボーン・カメラの最終姿勢が確定した後に投影行列を読む
 	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
@@ -368,6 +371,7 @@ void UVrmSceneCaptureComponent2D::EnsureTextureTargetCreated()
 	int32 Width = BufferSize.X > 0 ? BufferSize.X : 256;
 	int32 Height = BufferSize.Y > 0 ? BufferSize.Y : 256;
 
+	UnscaledViewSize = FIntPoint(Width, Height);
 	if (RenderTargetResolutionDivisorX > 0)
 	{
 		Width = FMath::Max(1, FMath::FloorToInt(static_cast<float>(Width) / RenderTargetResolutionDivisorX));
@@ -654,6 +658,7 @@ void UVrmSceneCaptureComponent2D::TickComponent(float DeltaTime, ELevelTick Tick
 
 	// RT のアスペクトはビュー矩形に必ず一致させる。
 	// ズレると合成結果が非等方に伸びるため、投影行列を決めた後に呼ぶ。
+	UnscaledViewSize = ViewSize;
 	ResizeRenderTargets(ViewSize);
 
 	bUseCustomProjectionMatrix = true;
