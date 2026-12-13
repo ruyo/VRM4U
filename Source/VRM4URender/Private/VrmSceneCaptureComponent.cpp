@@ -29,6 +29,7 @@
 
 #if WITH_EDITOR
 #include "Editor.h"
+#include "UObject/UnrealType.h"
 #include "Slate/SceneViewport.h"
 #include "LevelEditorViewport.h"
 #include "Settings/LevelEditorViewportSettings.h"
@@ -281,6 +282,20 @@ public:
 UVrmSceneCaptureComponent2D::UVrmSceneCaptureComponent2D(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
+#if WITH_EDITOR && UE_VERSION_OLDER_THAN(5, 8, 0)
+	// Keep the serialized fields, but only expose shadow controls on engines that can capture them.
+	if (HasAnyFlags(RF_ClassDefaultObject) && GetClass() == StaticClass())
+	{
+		for (FProperty* Property : TFieldRange<FProperty>(StaticClass(), EFieldIterationFlags::None))
+		{
+			if (Property->GetMetaData(TEXT("Category")) == TEXT("Capture Settings|Shadow"))
+			{
+				Property->ClearPropertyFlags(CPF_Edit | CPF_BlueprintVisible | CPF_BlueprintReadOnly);
+			}
+		}
+	}
+#endif
+
 	ShadowMaskR.Source = EVrmShadowMaskSource::AutoDirectional;
 	ShadowMaskG.Source = EVrmShadowMaskSource::AllLocalLights;
 
