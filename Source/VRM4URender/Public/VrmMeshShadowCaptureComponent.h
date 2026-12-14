@@ -14,8 +14,8 @@ class FVrmMeshShadowCaptureExtension;
 UENUM(BlueprintType)
 enum class EVrmMeshShadowCaptureMaterialMode : uint8
 {
-	Dedicated,
-	ParentMaterials
+	ParentMaterials UMETA(DisplayName = "Use Mesh Materials"),
+	Dedicated UMETA(DisplayName = "Use Shadow Material")
 };
 
 /** Orthographic shadow of selected material slots on the directly attached skinned mesh (UE 5.8+).
@@ -43,9 +43,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow Caster")
 	TArray<FName> MaterialSlots;
 
-	/** Dedicated uses ShadowMaterial or the built-in alpha caster. Parent Materials evaluates each slot's material. */
+	/** Use Mesh Materials evaluates each mesh slot with its current overrides. Use Shadow Material applies ShadowMaterial or the built-in alpha caster. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow Caster")
-	EVrmMeshShadowCaptureMaterialMode MaterialMode = EVrmMeshShadowCaptureMaterialMode::Dedicated;
+	EVrmMeshShadowCaptureMaterialMode MaterialMode = EVrmMeshShadowCaptureMaterialMode::ParentMaterials;
 
 	/** Optional surface material with Used with Skeletal Mesh enabled. Leave empty for the built-in caster. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow Caster", meta=(EditCondition="MaterialMode == EVrmMeshShadowCaptureMaterialMode::Dedicated"))

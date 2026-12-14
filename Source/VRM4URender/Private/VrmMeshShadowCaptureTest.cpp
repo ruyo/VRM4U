@@ -54,6 +54,9 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	TestTrue(TEXT("Per-component depth"), A->ShadowDepth != B->ShadowDepth);
 	TestTrue(TEXT("Per-component projection"), A->ShadowProjectionData != B->ShadowProjectionData);
 	TestEqual(TEXT("Default R32f format"), A->ShadowDepth->GetFormat(), PF_R32_FLOAT);
+	TestTrue(TEXT("Use Mesh Materials is the default"), A->MaterialMode == EVrmMeshShadowCaptureMaterialMode::ParentMaterials);
+	// Establish the built-in caster baseline before testing the material passes.
+	A->MaterialMode = B->MaterialMode = EVrmMeshShadowCaptureMaterialMode::Dedicated;
 	A->bUseOpacityMask = false;
 
 	auto* View = NewObject<USceneCaptureComponent2D>(World->SpawnActor<AActor>());

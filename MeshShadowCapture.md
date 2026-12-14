@@ -47,11 +47,11 @@ return VrmSampleShadowMask(ShadowMask, ViewportUV);
 
 | Material Mode | 描画方法 |
 | --- | --- |
-| Dedicated、Shadow Material 未指定（既定） | 軽量な組み込み描画。Use Opacity Mask が有効なら UV0 で mtoon_tex_MainTex のアルファを比較。パラメータ名は変更可能。テクスチャがない場合は全面を描画 |
-| Dedicated、Shadow Material 指定 | 選択された全セクションに同じ影用の Surface マテリアルを適用 |
-| Parent Materials | 親のスロットごとのマテリアルを使用。MID による上書きも対象 |
+| Use Mesh Materials（既定） | 親メッシュの各スロットに現在適用されているマテリアルを使用。MID などで上書きした場合はそちらを優先 |
+| Use Shadow Material、Shadow Material 未指定 | 軽量な組み込み描画。Use Opacity Mask が有効なら UV0 で mtoon_tex_MainTex のアルファを比較。パラメータ名は変更可能。テクスチャがない場合は全面を描画 |
+| Use Shadow Material、Shadow Material 指定 | 選択された全セクションに同じ影用の Surface マテリアルを適用 |
 
-Surface マテリアルは Used with Skeletal Mesh を有効にしてください。マテリアル経路では WPO とマスクを評価し、Masked にはマテリアル自身のクリップ値、Translucent には Mask Threshold を使います。半透明の影は二値です。色合成や SceneColor などのシーンテクスチャに依存する処理は再現しません。特殊半透明の見た目と落ち影を独立させる場合は Dedicated が適しています。出力先の RT を影を描く側の WPO やマスク計算に使わないでください。
+Surface マテリアルは Used with Skeletal Mesh を有効にしてください。マテリアル経路では WPO とマスクを評価し、Masked にはマテリアル自身のクリップ値、Translucent には Mask Threshold を使います。半透明の影は二値です。色合成や SceneColor などのシーンテクスチャに依存する処理は再現しません。特殊半透明の見た目と落ち影を独立させる場合は Use Shadow Material が適しています。出力先の RT を影を描く側の WPO やマスク計算に使わないでください。
 
 ## 出力と更新
 
