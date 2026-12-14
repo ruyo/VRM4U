@@ -2,13 +2,13 @@
 
 // Bilinear box PCF. A 1/3/5-texel kernel covers a 2/4/6-texel footprint.
 float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float2 uv,
-	float compareDepth, bool reversedZ, int quality)
+	float compareDepth, bool reversedZ, int quality, bool dense = false)
 {
 	int2 center = min(int2(uv * tileSize), tileSize - 1);
 	if (quality <= 1) // Includes metadata from captures made before PCF was added.
 	{
 		float depth = Atlas.Load(int3(tileOrigin + center, 0)).r;
-		if (depth < 0) return -1;
+		if (!dense && depth < 0) return -1;
 		return reversedZ ? compareDepth >= depth : compareDepth <= depth;
 	}
 
@@ -30,7 +30,7 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 			// Gather order -> top-left, top-right, bottom-left, bottom-right.
 			float4 depths = Atlas.GatherRed(GlobalPointClampedSampler, gatherUV).wzxy;
 			int2 lane = center - block;
-			if (all(lane >= 0) && all(lane <= 1) && depths[(lane.x & 1) + 2 * (lane.y & 1)] < 0)
+			if (!dense && all(lane >= 0) && all(lane <= 1) && depths[(lane.x & 1) + 2 * (lane.y & 1)] < 0)
 				return -1; // Unmapped center: try the next coarser projection.
 
 			float2 wx = float2(x == 0 ? 1 - fraction.x : 1, x + 1 == last ? fraction.x : 1);
@@ -38,7 +38,8 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 			int2 bx = block.x + int2(0, 1), by = block.y + int2(0, 1);
 			wx *= (bx >= 0) * (bx < tileSize.x);
 			wy *= (by >= 0) * (by < tileSize.y);
-			float4 weights = wx.xyxy * wy.xxyy * (depths >= 0);
+			float4 weights = wx.xyxy * wy.xxyy;
+			if (!dense) weights *= (depths >= 0);
 			float4 lit = reversedZ ? compareDepth >= depths : compareDepth <= depths;
 			visibleWeight += dot(weights, lit);
 			validWeight += dot(weights, float4(1,1,1,1));
@@ -95,6 +96,29 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPositi
 		groupVisibility = min(groupVisibility, lit);
 	}
 	return haveCascade ? lerp(visibility, groupVisibility, groupWeight) : 1;
+}
+
+// MeshShadowCapture only: one dense orthographic reversed-Z map covering the whole texture.
+// The capture clears the matrix to zero when disabled. Its last W is 1 for a valid projection.
+float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, float3 WorldPosition, float Bias = 0.5, bool usePCF = true, int qualityOverride = 0)
+{
+	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
+	float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, 0, 0)).xyz;
+	float3 row0 = Metadata.Load(int3(3, 0, 0)).xyz;
+	float3 row1 = Metadata.Load(int3(4, 0, 0)).xyz;
+	float3 row2 = Metadata.Load(int3(5, 0, 0)).xyz;
+	float4 offset = Metadata.Load(int3(6, 0, 0));
+	float3 p = relative.x * row0 + relative.y * row1 + relative.z * row2 + offset.xyz;
+	float compareDepth = p.z + max(Bias, 0) * length(float3(row0.z, row1.z, row2.z));
+	int quality = usePCF ? (qualityOverride > 0 ? min(qualityOverride, 4) : int(originAndQuality.w)) : 1;
+
+	uint width, height;
+	Depth.GetDimensions(width, height);
+	float visibility = VrmFilterShadowTile(Depth, int2(0, 0), int2(width, height), saturate(p.xy),
+		compareDepth, true, quality, true);
+	// Mask the result instead of branching on projection kind or coverage.
+	float valid = offset.w * all(p >= 0) * all(p.xy < 1) * (p.z <= 1);
+	return lerp(1.0, visibility, valid);
 }
 
 // Linear RGB screen-space visibility. Outside the captured viewport is fully lit.

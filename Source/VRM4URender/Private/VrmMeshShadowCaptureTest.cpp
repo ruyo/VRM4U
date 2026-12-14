@@ -189,9 +189,19 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Sample->IncludeFilePaths.Add(TEXT("/VRM4UShaders/Private/VrmShadowAtlas.ush"));
 	Sample->OutputType = CMOT_Float3;
 	Sample->Code = FString::Printf(TEXT("float3 P = float3(%.9f, %.9f, %.9f); ")
-		TEXT("return float3(VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P+float3(2,0,0), 0.1, false), ")
-		TEXT("VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), 0.1, true, 1), ")
-		TEXT("VrmSampleShadowMask(ShadowDepth, float2(%.9f, %.9f)).r);"), Hit.X, Hit.Y, Hit.Z, U, V);
+		TEXT("int2 xy = int2(Parameters.SvPosition.xy); ")
+		TEXT("if (all(xy == 128)) return float3(VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P+float3(2,0,0), 0.1, false), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), 0.1, true, 1), ")
+		TEXT("VrmSampleShadowMask(ShadowDepth, float2(%.9f, %.9f)).r); ")
+		// Compare both paths over the silhouette and beyond the projection. Subpixel offsets exercise PCF.
+		TEXT("float2 uv = (float2(xy) + float2(0.25, 0.75) - 128) / 224.0; ")
+		TEXT("P = float3(%.9f, %.9f, %.9f) + float3(550, uv.x * %.9f, -uv.y * %.9f); ")
+		TEXT("int q = xy.x %% 5; ")
+		TEXT("float a = VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, q); ")
+		TEXT("float b = VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, q); ")
+		TEXT("return float3(a, b, VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, 2));"),
+		Hit.X, Hit.Y, Hit.Z, U, V, A->GetComponentLocation().X, A->GetComponentLocation().Y,
+		A->GetComponentLocation().Z, A->OrthoWidth, A->OrthoWidth);
 	Sample->Inputs.Reset();
 	for (FName Name : {FName(TEXT("ShadowDepth")), FName(TEXT("ShadowProjectionData"))})
 	{
@@ -220,17 +230,36 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	View->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
 	View->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
 	FAssetCompilingManager::Get().FinishAllCompilation();
-	auto Probe = [&]()
+	auto Probe = [&](bool bEnabled)
 	{
 		A->CaptureShadow();
 		Capture();
 		const auto Colors = Read(View->TextureTarget);
-		return Colors.Num() == 256*256 ? Colors[128*256+128] : FLinearColor::Black;
+		if (!TestEqual(TEXT("Receiver dimensions"), Colors.Num(), 256*256)) return FLinearColor::Black;
+		int32 Mismatches = 0;
+		int32 Partial[5] = {};
+		for (int32 I = 0; I < Colors.Num(); ++I)
+		{
+			if (I == 128*256+128) continue;
+			const auto& Pixel = Colors[I];
+			const int32 Quality = (I % 256) % 5;
+			if (!FMath::IsNearlyEqual(Pixel.R, Pixel.G, 0.001f) ||
+				(Quality == 2 && !FMath::IsNearlyEqual(Pixel.B, Pixel.G, 0.001f)) ||
+				(!bEnabled && Pixel.R < 0.99f)) ++Mismatches;
+			if (Pixel.R > 0.01f && Pixel.R < 0.99f) ++Partial[Quality];
+		}
+		TestEqual(TEXT("Mesh and generic visibility agree"), Mismatches, 0);
+		if (bEnabled)
+		{
+			TestEqual(TEXT("Quality 1 stays binary"), Partial[1], 0);
+			TestTrue(TEXT("Default and explicit PCF filter edges"), Partial[0] && Partial[2] && Partial[3] && Partial[4]);
+		}
+		return Colors[128*256+128];
 	};
 	A->bEnabled = false;
-	const auto Off = Probe();
+	const auto Off = Probe(false);
 	A->bEnabled = true;
-	const auto On = Probe();
+	const auto On = Probe(true);
 	AddInfo(FString::Printf(TEXT("Receiver disabled %s, enabled %s"), *Off.ToString(), *On.ToString()));
 	TestTrue(TEXT("Disabled returns full visibility"), Off.R > 0.99f && Off.G > 0.99f);
 	TestTrue(TEXT("Receiver in shadow behind caster, lit in front"), On.R < 0.01f && On.G > 0.99f);

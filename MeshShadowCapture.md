@@ -12,14 +12,24 @@ UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加の�
 6. BeginPlay で顔の Dynamic Material Instance を作り、コンポーネントの Apply To Material に渡します。複数の顔マテリアルにはそれぞれ設定します。RT の参照先を切り替えたときは再設定します。
 
 ```hlsl
-return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 0.2, true, 2);
+return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 0.2, true, 2);
 ```
+
+### 影の取得元に合わせた関数の選択
+
+| 取得元 | Custom ノードで使う関数 |
+| --- | --- |
+| Vrm Mesh Shadow Capture のみ | `VrmSampleMeshShadowMap` |
+| 通常ライト、VSM、または取得元を切り替える場合 | `VrmSampleShadowMap` |
+| 画面空間の RT_ShadowMask | `VrmSampleShadowMask` |
+
+`VrmSampleMeshShadowMap` は1枚全体を使う平行投影専用です。投影種別の判定、カスケードの探索、透視除算を省き、投影行列と原点の計6か所を読みます。通常ライトのアトラスには使用できません。`VrmSampleShadowMap` は従来どおり両方の投影に対応します。どちらも同じ引数を使います。フィルタ品質を固定する場合は、上の例のように最後の2引数を定数で指定します。
 
 結果は明部が 1、影が 0 です。影の強さは `1 - Visibility` に顔側のマスクや強度を掛けて調整します。範囲外と無効な投影は明部になります。
 
 | 引数 | 内容 |
 | --- | --- |
-| ShadowDepth, ShadowProjectionData | 同じコンポーネントの出力2枚。通常の VRM4U ShadowAtlas の組み合わせにも対応 |
+| ShadowDepth, ShadowProjectionData | 同じコンポーネントの深度と投影情報の2枚 |
 | WorldPosition | 絶対ワールド座標 |
 | Bias | 深度比較のバイアス。cm、既定 0.5 |
 | usePCF | 既定 true。false では1点比較 |
@@ -31,7 +41,7 @@ return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 0.2,
 return VrmSampleShadowMask(ShadowMask, ViewportUV);
 ```
 
-旧関数名 `VrmSampleShadowAtlas` を使った外部の Custom ノードは `VrmSampleShadowMap` に置き換えてください。
+旧関数名 `VrmSampleShadowAtlas` を使った外部の Custom ノードは、取得元に合わせて `VrmSampleShadowMap` または `VrmSampleMeshShadowMap` に置き換えてください。
 
 ## 影を描くマテリアル
 
