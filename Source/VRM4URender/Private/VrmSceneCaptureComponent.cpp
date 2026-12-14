@@ -99,14 +99,9 @@ namespace VrmSceneCaptureLocal {
 
 
 
-class FVrmSceneCaptureSceneViewExtension : public ISceneViewExtension, public TSharedFromThis<FVrmSceneCaptureSceneViewExtension, ESPMode::ThreadSafe>
+class FVrmSceneCaptureSceneViewExtension final : public ISceneViewExtension
 {
 public:
-	FVrmSceneCaptureSceneViewExtension(const FAutoRegister& AutoRegister)
-	{ }
-
-	virtual ~FVrmSceneCaptureSceneViewExtension() = default;
-
 	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override {};
 
 	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {};
@@ -435,7 +430,8 @@ void UVrmSceneCaptureComponent2D::OnRegister()
 #endif
 	if (!SceneViewExtension.IsValid())
 	{
-		SceneViewExtension = FSceneViewExtensions::NewExtension<FVrmSceneCaptureSceneViewExtension>();
+		// A global extension would copy every scene capture into this component's targets.
+		SceneViewExtension = MakeShared<FVrmSceneCaptureSceneViewExtension, ESPMode::ThreadSafe>();
 
 		SceneViewExtension->RT_BaseColor = RT_BaseColor;
 		SceneViewExtension->RT_Normal = RT_Normal;
@@ -443,6 +439,7 @@ void UVrmSceneCaptureComponent2D::OnRegister()
 		SceneViewExtension->RT_Depth = RT_Depth;
 		SceneViewExtension->RT_CustomStencil = RT_CustomStencil;
 		SceneViewExtension->RT_CustomDepth = RT_CustomDepth;
+		SceneViewExtensions.Add(SceneViewExtension);
 	}
 
 
@@ -462,14 +459,8 @@ void UVrmSceneCaptureComponent2D::OnUnregister()
 
 	if (SceneViewExtension.IsValid())
 	{
+		// Already queued view families retain their own reference until rendering finishes.
 		SceneViewExtensions.Remove(SceneViewExtension);
-
-		SceneViewExtension->RT_BaseColor = nullptr;
-		SceneViewExtension->RT_Normal = nullptr;
-		SceneViewExtension->RT_MRS = nullptr;
-		SceneViewExtension->RT_Depth = nullptr;
-		SceneViewExtension->RT_CustomStencil = nullptr;
-		SceneViewExtension->RT_CustomDepth = nullptr;
 		SceneViewExtension.Reset();
 	}
 

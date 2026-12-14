@@ -3,6 +3,7 @@
 
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 8, 0)
 #include "AssetCompilingManager.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -97,6 +98,51 @@ bool FVrmCaptureGBufferTest::RunTest(const FString&)
 	CheckRGB(TEXT("BaseColor"), Capture->RT_BaseColor, Base);
 	CheckRGB(TEXT("Encoded normal"), Capture->RT_Normal, FLinearColor(0,0.5f,0.5f));
 	CheckRGB(TEXT("MRS"), Capture->RT_MRS, FLinearColor(0,0.4f,0.67f));
+
+	// A second camera looks down +Y at a different color and face normal.
+	const FLinearColor OtherBase(0.85f, 0.15f, 0.1f);
+	auto* OtherCube = World->SpawnActor<AStaticMeshActor>(FVector(0,200,0), FRotator::ZeroRotator);
+	OtherCube->GetStaticMeshComponent()->SetStaticMesh(Cube->GetStaticMeshComponent()->GetStaticMesh());
+	auto* OtherMaterial = NewObject<UMaterial>();
+	OtherMaterial->GetEditorOnlyData()->BaseColor.UseConstant = true;
+	OtherMaterial->GetEditorOnlyData()->BaseColor.Constant = OtherBase.ToFColorSRGB();
+	OtherMaterial->PostEditChange();
+	OtherMaterial->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+	OtherCube->GetStaticMeshComponent()->SetMaterial(0, OtherMaterial);
+	FAssetCompilingManager::Get().FinishAllCompilation();
+
+	auto* OtherActor = World->SpawnActor<AActor>();
+	auto* Other = NewObject<UVrmSceneCaptureComponent2D>(OtherActor);
+	OtherActor->SetRootComponent(Other);
+	Other->bCaptureOnMovement = Other->bCaptureEveryFrame = false;
+	Other->TextureTarget = MakeRT(128, PF_FloatRGBA, true);
+	Other->RT_BaseColor = MakeRT(128, PF_B8G8R8A8, false);
+	Other->RT_ShadowDepth = MakeRT(128, PF_R32_FLOAT, true);
+	Other->RegisterComponent();
+	Other->SetWorldLocationAndRotation(FVector::ZeroVector, FRotator(0,90,0));
+	World->SendAllEndOfFrameUpdates();
+
+	Capture->CaptureScene();
+	Other->CaptureScene();
+	FlushRenderingCommands();
+	CheckRGB(TEXT("A after B with shadow capture"), Capture->RT_BaseColor, Base);
+	CheckRGB(TEXT("Normal A after B"), Capture->RT_Normal, FLinearColor(0,0.5f,0.5f));
+	CheckRGB(TEXT("MRS A after B"), Capture->RT_MRS, FLinearColor(0,0.4f,0.67f));
+	CheckRGB(TEXT("BaseColor B"), Other->RT_BaseColor, OtherBase);
+
+	Capture->CaptureScene();
+	FlushRenderingCommands();
+	CheckRGB(TEXT("B after A"), Other->RT_BaseColor, OtherBase);
+
+	auto* Stock = NewObject<USceneCaptureComponent2D>(World->SpawnActor<AActor>());
+	Stock->bCaptureOnMovement = Stock->bCaptureEveryFrame = false;
+	Stock->TextureTarget = MakeRT(128, PF_FloatRGBA, true);
+	Stock->RegisterComponent();
+	Stock->SetWorldLocationAndRotation(FVector::ZeroVector, FRotator(0,90,0));
+	World->SendAllEndOfFrameUpdates();
+	Stock->CaptureScene();
+	FlushRenderingCommands();
+	CheckRGB(TEXT("A after stock SceneCapture2D"), Capture->RT_BaseColor, Base);
 	return true;
 }
 #endif
