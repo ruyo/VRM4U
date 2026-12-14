@@ -1,0 +1,240 @@
+#include "Misc/AutomationTest.h"
+#include "Misc/EngineVersionComparison.h"
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 8, 0)
+#include "VrmMeshShadowCaptureComponent.h"
+#include "VrmPoseableMeshComponent.h"
+#include "AssetCompilingManager.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Tests/AutomationEditorCommon.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Engine/StaticMeshActor.h"
+#include "Components/StaticMeshComponent.h"
+#include "TextureResource.h"
+#include "ShaderCompiler.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVrmMeshShadowCaptureTest, "VRM4U.Render.MeshShadowCapture",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	USkeletalMesh* Asset = LoadObject<USkeletalMesh>(nullptr, TEXT("/VRM4U/Util/BaseCharacter/Mesh/SK_VRoidSimple.SK_VRoidSimple"));
+	if (!World || !Asset || GUsingNullRHI) { AddError(TEXT("Requires VRoidSimple and a rendering RHI")); return false; }
+	FAssetCompilingManager::Get().FinishAllCompilation();
+	const auto Bounds = Asset->GetBounds();
+	auto MakeShadow = [&](bool bPoseable)
+	{
+		auto* Actor = World->SpawnActor<AActor>();
+		USkinnedMeshComponent* Parent = bPoseable ? static_cast<USkinnedMeshComponent*>(NewObject<UVrmPoseableMeshComponent>(Actor))
+			: NewObject<USkeletalMeshComponent>(Actor);
+		Actor->SetRootComponent(Parent);
+		Parent->SetSkinnedAssetAndUpdate(Asset);
+		Parent->RegisterComponent();
+		Parent->SetWorldLocation(FVector(0, bPoseable ? 100 : 0, 0));
+		auto* Shadow = NewObject<UVrmMeshShadowCaptureComponent>(Actor);
+		Shadow->SetupAttachment(Parent);
+		Shadow->SetRelativeLocation(Bounds.Origin - FVector(300,0,0));
+		Shadow->OrthoWidth = Bounds.SphereRadius * 2;
+		Shadow->FarPlane = 600;
+		Shadow->bUpdateWhenNotRendered = true;
+		Shadow->RegisterComponent();
+		return Shadow;
+	};
+	auto* A = MakeShadow(false);
+	auto* B = MakeShadow(true);
+	if (!TestNotNull(TEXT("Auto depth"), A->ShadowDepth.Get()) || !TestNotNull(TEXT("Auto projection"), B->ShadowProjectionData.Get())) return false;
+	TestEqual(TEXT("Default resolution"), A->ShadowDepth->SizeX, 1024);
+	TestTrue(TEXT("Per-component depth"), A->ShadowDepth != B->ShadowDepth);
+	TestTrue(TEXT("Per-component projection"), A->ShadowProjectionData != B->ShadowProjectionData);
+	TestEqual(TEXT("Default R32f format"), A->ShadowDepth->GetFormat(), PF_R32_FLOAT);
+	A->bUseOpacityMask = false;
+
+	auto* View = NewObject<USceneCaptureComponent2D>(World->SpawnActor<AActor>());
+	View->bCaptureEveryFrame = false;
+	View->bCaptureOnMovement = false;
+	View->TextureTarget = NewObject<UTextureRenderTarget2D>(View);
+	View->TextureTarget->InitCustomFormat(256,256,PF_FloatRGBA,true);
+	View->TextureTarget->UpdateResourceImmediate(true);
+	View->RegisterComponent();
+	View->SetWorldLocation(Bounds.Origin - FVector(400,0,0));
+	FAssetCompilingManager::Get().FinishAllCompilation();
+	auto Capture = [&]()
+	{
+		World->SendAllEndOfFrameUpdates();
+		View->CaptureScene();
+		FlushRenderingCommands();
+	};
+	auto Read = [](UTextureRenderTarget2D* RT)
+	{
+		TArray<FLinearColor> Pixels;
+		FReadSurfaceDataFlags Flags(RCM_MinMax);
+		Flags.SetLinearToGamma(false);
+		RT->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(Pixels, Flags);
+		return Pixels;
+	};
+	auto Coverage = [&](UVrmMeshShadowCaptureComponent* Shadow)
+	{
+		int32 Count = 0;
+		for (auto& Pixel : Read(Shadow->ShadowDepth))
+			if (Pixel.R > 0 && Pixel.R < 1) ++Count;
+		return Count;
+	};
+	Capture();
+	TestTrue(TEXT("Both default 1024 targets contain depth"), Coverage(A) > 0 && Coverage(B) > 0);
+	A->Resolution = B->Resolution = 256;
+	A->CaptureShadow();
+	B->CaptureShadow();
+	Capture();
+	for (auto* Shadow : {A, B})
+	{
+		const auto Rows = Read(Shadow->ShadowProjectionData);
+		if (!TestEqual(TEXT("Projection dimensions"), Rows.Num(), 640)) return false;
+		TestEqual(TEXT("One projection"), Rows[0].R, 1.f);
+		TestEqual(TEXT("Reversed orthographic"), Rows[0].G, 6.f);
+		TestEqual(TEXT("Actual tile size"), Rows[1].B, 256.f);
+		TestTrue(TEXT("Projection origin follows parent"), FMath::IsNearlyEqual(double(Rows[7].G + Rows[8].G), Shadow->GetComponentLocation().Y, 0.001));
+		TestTrue(TEXT("Parent has depth coverage"), Coverage(Shadow) > 0);
+	}
+	B->bCaptureEveryFrame = false;
+	auto* OriginalParent = B->GetAttachParent();
+	TestTrue(TEXT("Attach to a non-mesh"), B->AttachToComponent(A, FAttachmentTransformRules::KeepRelativeTransform));
+	Capture();
+	TestEqual(TEXT("Only the immediate parent can cast"), Coverage(B), 0);
+	TestTrue(TEXT("Reattach to poseable"), B->AttachToComponent(OriginalParent, FAttachmentTransformRules::KeepRelativeTransform));
+	Capture();
+	TestTrue(TEXT("Reattachment refreshes a single-shot output"), Coverage(B) > 0);
+	const int32 FullCoverage = Coverage(A);
+	A->MaterialSlots = {FName(TEXT("MissingSlot"))};
+	A->CaptureShadow();
+	Capture();
+	TestEqual(TEXT("Invalid slot clears metadata"), Read(A->ShadowProjectionData)[0].R, 0.f);
+	TestEqual(TEXT("Invalid slot clears depth"), Coverage(A), 0);
+	TestTrue(TEXT("Other parent unaffected"), Coverage(B) > 0);
+	A->MaterialSlots.Reset();
+	A->CaptureShadow();
+	B->bEnabled = false;
+	Capture();
+	TestEqual(TEXT("Full mesh restored"), Coverage(A), FullCoverage);
+	TestEqual(TEXT("Disabled component clears metadata"), Read(B->ShadowProjectionData)[0].R, 0.f);
+	auto* Parent = CastChecked<USkinnedMeshComponent>(A->GetAttachParent());
+	const auto Names = Parent->GetMaterialSlotNames();
+	const FName* Hair = Names.FindByPredicate([](FName Name){ return Name.ToString().Contains(TEXT("Hair")); });
+	if (!TestNotNull(TEXT("Hair slot"), Hair)) return false;
+	A->MaterialSlots = {*Hair};
+	A->CaptureShadow();
+	Capture();
+	const int32 HairCoverage = Coverage(A);
+	TestTrue(TEXT("One slot draws a subset"), HairCoverage > 0 && HairCoverage < FullCoverage);
+	A->MaterialSlots.Reset();
+	A->bCaptureEveryFrame = false;
+	if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+	A->MaterialMode = EVrmMeshShadowCaptureMaterialMode::ParentMaterials;
+	A->CaptureShadow();
+	Capture();
+	// UE can queue individual material permutations when the mesh pass is first requested.
+	if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+	Capture();
+	const int32 ParentCoverage = Coverage(A);
+	AddInfo(FString::Printf(TEXT("Built-in: %d, parent materials: %d"), FullCoverage, ParentCoverage));
+	TestTrue(TEXT("Original parent materials draw"), ParentCoverage > 0);
+	A->MaterialMode = EVrmMeshShadowCaptureMaterialMode::Dedicated;
+	A->ShadowMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
+	A->CaptureShadow();
+	Capture();
+	TestTrue(TEXT("Dedicated material draws"), Coverage(A) > 0);
+
+	// A real translucent surface should cast only when its opacity passes the local cutoff.
+	auto* Glass = NewObject<UMaterial>(GetTransientPackage());
+	Glass->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+	Glass->SetShadingModel(MSM_Unlit);
+	Glass->BlendMode = BLEND_Translucent;
+	auto* Opacity = NewObject<UMaterialExpressionConstant>(Glass);
+	Opacity->R = 0.4f;
+	Glass->GetExpressionCollection().AddExpression(Opacity);
+	Glass->GetEditorOnlyData()->Opacity.Connect(0, Opacity);
+	Glass->PostEditChange();
+	Glass->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+	A->ShadowMaterial = Glass;
+	A->MaskThreshold = 0.25f;
+	A->CaptureShadow();
+	Capture();
+	if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+	Capture();
+	TestTrue(TEXT("Translucent override above cutoff"), Coverage(A) > 0);
+	A->MaskThreshold = 0.75f;
+	A->CaptureShadow();
+	Capture();
+	TestEqual(TEXT("Translucent override below cutoff"), Coverage(A), 0);
+
+	// Probe both sides of one actual caster pixel in the same view that regenerates the shadow.
+	A->ShadowMaterial = nullptr;
+	A->CaptureShadow();
+	Capture();
+	const auto Depth = Read(A->ShadowDepth);
+	const int32 Index = Depth.IndexOfByPredicate([](const FLinearColor& Pixel){ return Pixel.R > 0.05f && Pixel.R < 0.95f; });
+	if (!TestTrue(TEXT("Has a surface for the receiver probe"), Index != INDEX_NONE)) return false;
+	const float U = ((Index % 256) + 0.5f) / 256;
+	const float V = ((Index / 256) + 0.5f) / 256;
+	const FVector Hit = A->GetComponentLocation() + FVector((1 - Depth[Index].R) * A->FarPlane, (U - 0.5) * A->OrthoWidth, (0.5 - V) * A->OrthoWidth);
+	auto* Material = NewObject<UMaterial>(GetTransientPackage());
+	auto* Sample = NewObject<UMaterialExpressionCustom>(Material);
+	Material->GetExpressionCollection().AddExpression(Sample);
+	Sample->IncludeFilePaths.Add(TEXT("/VRM4UShaders/Private/VrmShadowAtlas.ush"));
+	Sample->OutputType = CMOT_Float3;
+	Sample->Code = FString::Printf(TEXT("float3 P = float3(%.9f, %.9f, %.9f); ")
+		TEXT("return float3(VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P+float3(2,0,0), 0.1, false), ")
+		TEXT("VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), 0.1, true, 1), ")
+		TEXT("VrmSampleShadowMask(ShadowDepth, float2(%.9f, %.9f)).r);"), Hit.X, Hit.Y, Hit.Z, U, V);
+	Sample->Inputs.Reset();
+	for (FName Name : {FName(TEXT("ShadowDepth")), FName(TEXT("ShadowProjectionData"))})
+	{
+		auto* Texture = NewObject<UMaterialExpressionTextureObjectParameter>(Material);
+		Texture->ParameterName = Name;
+		Texture->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+		Material->GetExpressionCollection().AddExpression(Texture);
+		auto& Input = Sample->Inputs.AddDefaulted_GetRef();
+		Input.InputName = Name;
+		Input.Input.Connect(0, Texture);
+	}
+	Material->SetShadingModel(MSM_Unlit);
+	Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Sample);
+	Material->PostEditChange();
+	Material->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+	if (!TestFalse(TEXT("Receiver compiled"), Material->IsCompilingOrHadCompileError(GMaxRHIShaderPlatform))) return false;
+	auto* Instance = UMaterialInstanceDynamic::Create(Material, View);
+	TestTrue(TEXT("Bind the two automatic targets"), A->ApplyToMaterial(Instance));
+	auto* Screen = World->SpawnActor<AStaticMeshActor>(FVector(-2000,0,0), FRotator::ZeroRotator);
+	Screen->GetStaticMeshComponent()->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+	Screen->GetStaticMeshComponent()->SetMaterial(0, Instance);
+	View->SetWorldLocation(FVector(-2100,0,0));
+	View->CaptureSource = SCS_SceneColorHDR;
+	View->PostProcessSettings.bOverride_AutoExposureMethod = true;
+	View->PostProcessSettings.AutoExposureMethod = AEM_Manual;
+	View->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+	View->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
+	FAssetCompilingManager::Get().FinishAllCompilation();
+	auto Probe = [&]()
+	{
+		A->CaptureShadow();
+		Capture();
+		const auto Colors = Read(View->TextureTarget);
+		return Colors.Num() == 256*256 ? Colors[128*256+128] : FLinearColor::Black;
+	};
+	A->bEnabled = false;
+	const auto Off = Probe();
+	A->bEnabled = true;
+	const auto On = Probe();
+	AddInfo(FString::Printf(TEXT("Receiver disabled %s, enabled %s"), *Off.ToString(), *On.ToString()));
+	TestTrue(TEXT("Disabled returns full visibility"), Off.R > 0.99f && Off.G > 0.99f);
+	TestTrue(TEXT("Receiver in shadow behind caster, lit in front"), On.R < 0.01f && On.G > 0.99f);
+	TestTrue(TEXT("Mask function samples viewport UV"), FMath::IsNearlyEqual(On.B, Depth[Index].R, 0.005f));
+	return true;
+}
+#endif

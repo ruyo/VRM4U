@@ -226,9 +226,9 @@ float4 ResolvePS(float4 position : SV_Position) : SV_Target0
 	{
 		float3 world = (SvPositionToTranslatedWorld(float4(pixel+0.5,z,1)) - View.TranslatedWorldCameraOrigin) + WorldOrigin;
 		if (any(AtlasHardChannels))
-			mask = lerp(mask,VrmSampleShadowAtlas(DepthAtlas,Metadata,world,0.5,false).xxx,AtlasHardChannels);
+			mask = lerp(mask,VrmSampleShadowMap(DepthAtlas,Metadata,world,0.5,false).xxx,AtlasHardChannels);
 		if (any(AtlasFilteredChannels))
-			mask = lerp(mask,VrmSampleShadowAtlas(DepthAtlas,Metadata,world,0.5,true).xxx,AtlasFilteredChannels);
+			mask = lerp(mask,VrmSampleShadowMap(DepthAtlas,Metadata,world,0.5,true).xxx,AtlasFilteredChannels);
 	}
 #endif
 	return float4(mask,1);

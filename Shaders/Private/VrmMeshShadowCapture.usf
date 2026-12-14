@@ -1,0 +1,26 @@
+// VRM4U mesh shadow capture. Position and UV streams belong to the parent mesh.
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float> Positions;
+Buffer<float2> TexCoords;
+uint UVStride;
+float4x4 LocalToShadow;
+Texture2D Opacity;
+SamplerState OpacitySampler;
+float Threshold;
+
+void MeshShadowCaptureVS(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
+{
+	uint start = 3 * id;
+	float3 p = float3(Positions[start], Positions[start+1], Positions[start+2]);
+	float4 shadow = mul(float4(p, 1), LocalToShadow);
+	position = float4(shadow.xy * float2(2, -2) + float2(-1, 1), shadow.z, 1);
+	uv = TexCoords[id * UVStride];
+}
+
+float MeshShadowCapturePS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+	if (Threshold > 0)
+		clip(Opacity.Sample(OpacitySampler, uv).a - Threshold);
+	return position.z;
+}

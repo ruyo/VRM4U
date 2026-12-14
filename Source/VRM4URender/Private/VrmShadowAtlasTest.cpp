@@ -127,7 +127,7 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 	Material->GetExpressionCollection().AddExpression(Sample);
 	Sample->IncludeFilePaths.Add(TEXT("/VRM4UShaders/Private/VrmShadowAtlas.ush"));
 	Sample->OutputType = CMOT_Float3;
-	Sample->Code = TEXT("return float3(VrmSampleShadowAtlas(DepthAtlas, Projections, float3(400,0,0), 0.05), VrmSampleShadowAtlas(DepthAtlas, Projections, float3(400,220,0), 0.05), VrmSampleShadowAtlas(DepthAtlas, Projections, float3(400,(Parameters.SvPosition.x-128)*2+60,0), 0.05));");
+	Sample->Code = TEXT("return float3(VrmSampleShadowMap(DepthAtlas, Projections, float3(400,0,0), 0.05), VrmSampleShadowMap(DepthAtlas, Projections, float3(400,220,0), 0.05), VrmSampleShadowMap(DepthAtlas, Projections, float3(400,(Parameters.SvPosition.x-128)*2+60,0), 0.05));");
 	Sample->Inputs.Reset();
 	for (FName Name : { FName(TEXT("DepthAtlas")), FName(TEXT("Projections")) })
 	{

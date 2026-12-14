@@ -1,0 +1,45 @@
+// Parent or override material evaluated on the cached, skinned vertex factory.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+float4x4 TranslatedToShadow;
+float TranslucentThreshold;
+
+struct FVrmShadowInterpolants
+{
+	FVertexFactoryInterpolantsVSToPS Factory;
+	float4 Position : SV_POSITION;
+	float3 Translated : TEXCOORD14;
+	float3 BeforeWPO : TEXCOORD15;
+};
+
+void MaterialShadowVS(FVertexFactoryInput Input, out FVrmShadowInterpolants Output)
+{
+	ResolvedView = ResolveView();
+	FVertexFactoryIntermediates Factory = GetVertexFactoryIntermediates(Input);
+	Output.BeforeWPO = VertexFactoryGetWorldPosition(Input, Factory).xyz;
+	FMaterialVertexParameters Params = GetMaterialVertexParameters(Input, Factory, Output.BeforeWPO,
+		VertexFactoryGetTangentToLocal(Input, Factory));
+	Output.Translated = Output.BeforeWPO + GetMaterialWorldPositionOffset(Params);
+	Output.Factory = VertexFactoryGetInterpolantsVSToPS(Input, Factory, Params);
+	float4 p = mul(float4(Output.Translated, 1), TranslatedToShadow);
+	Output.Position = float4(p.xy * float2(2,-2) + float2(-1,1), p.z, 1);
+}
+
+void MaterialShadowPS(FVrmShadowInterpolants Input OPTIONAL_IsFrontFace, out float depth : SV_Target0)
+{
+	ResolvedView = ResolveView();
+#if !MATERIALBLENDING_SOLID
+	FMaterialPixelParameters Params = GetMaterialPixelParameters(Input.Factory, Input.Position);
+	FPixelMaterialInputs Pixel;
+	float4 screen = mul(float4(Input.Translated, 1), ResolvedView.TranslatedWorldToClip);
+	CalcMaterialParametersEx(Params, Pixel, Input.Position, screen, bIsFrontFace, Input.Translated, Input.BeforeWPO);
+#if MATERIALBLENDING_MASKED
+	GetMaterialCoverageAndClipping(Params, Pixel);
+#else
+	clip(GetMaterialOpacity(Pixel) - TranslucentThreshold);
+#endif
+#endif
+	depth = Input.Position.z;
+}

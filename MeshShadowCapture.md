@@ -1,0 +1,74 @@
+# VrmMeshShadowCaptureComponent の使い方
+
+UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加のメッシュ、SceneCapture2D は不要です。
+
+## 前髪から顔に影を落とす
+
+1. Blueprint で、描画対象の Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh の**直下**に Vrm Mesh Shadow Capture を追加します。中間に Scene Component を挟むと描画が止まります。
+2. 親ソケットに頭ボーンを指定します。コンポーネントのローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
+3. Material Slots に前髪の**スロット名**を指定します。空配列はすべてのスロット、存在しない名前だけの配列は描画なしです。前髪と後ろ髪が同じスロットの場合は同時に描画されます。
+4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position を WorldPosition につなぎます。
+5. Custom ノードの Include File Paths に `/VRM4UShaders/Private/VrmShadowAtlas.ush` を追加し、出力を Float 1 にします。
+6. BeginPlay で顔の Dynamic Material Instance を作り、コンポーネントの Apply To Material に渡します。複数の顔マテリアルにはそれぞれ設定します。RT の参照先を切り替えたときは再設定します。
+
+```hlsl
+return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 0.2, true, 2);
+```
+
+結果は明部が 1、影が 0 です。影の強さは `1 - Visibility` に顔側のマスクや強度を掛けて調整します。範囲外と無効な投影は明部になります。
+
+| 引数 | 内容 |
+| --- | --- |
+| ShadowDepth, ShadowProjectionData | 同じコンポーネントの出力2枚。通常の VRM4U ShadowAtlas の組み合わせにも対応 |
+| WorldPosition | 絶対ワールド座標 |
+| Bias | 深度比較のバイアス。cm、既定 0.5 |
+| usePCF | 既定 true。false では1点比較 |
+| qualityOverride | 既定 0 で出力側の品質を使用。1 は1点、2～4 はフィルタ範囲を拡大 |
+
+画面空間の RT_ShadowMask だけは別関数です。Custom ノードの出力を Float 3 にし、Texture Object と ScreenPosition の ViewportUV を渡します。
+
+```hlsl
+return VrmSampleShadowMask(ShadowMask, ViewportUV);
+```
+
+旧関数名 `VrmSampleShadowAtlas` を使った外部の Custom ノードは `VrmSampleShadowMap` に置き換えてください。
+
+## 影を描くマテリアル
+
+| Material Mode | 描画方法 |
+| --- | --- |
+| Dedicated、Shadow Material 未指定（既定） | 軽量な組み込み描画。Use Opacity Mask が有効なら UV0 で mtoon_tex_MainTex のアルファを比較。パラメータ名は変更可能。テクスチャがない場合は全面を描画 |
+| Dedicated、Shadow Material 指定 | 選択された全セクションに同じ影用の Surface マテリアルを適用 |
+| Parent Materials | 親のスロットごとのマテリアルを使用。MID による上書きも対象 |
+
+Surface マテリアルは Used with Skeletal Mesh を有効にしてください。マテリアル経路では WPO とマスクを評価し、Masked にはマテリアル自身のクリップ値、Translucent には Mask Threshold を使います。半透明の影は二値です。色合成や SceneColor などのシーンテクスチャに依存する処理は再現しません。特殊半透明の見た目と落ち影を独立させる場合は Dedicated が適しています。出力先の RT を影を描く側の WPO やマスク計算に使わないでください。
+
+## 出力と更新
+
+- 1コンポーネントにつき ShadowDepth（既定 1024×1024、R32f、手前ほど大きい正規化深度）と ShadowProjectionData（10×64、RGBA32f）を自動生成します。手動で RT を指定すると指定サイズ・形式に初期化します。別の出力や別キャラと同じ RT を共有しないでください。
+- Capture Every Frame を無効にすると初回と Capture Shadow 呼び出し時に更新します。実際の描画は次の対応ビューの BasePass 前です。Update When Not Rendered は親の可視履歴による更新抑制を解除します。親自身のスキニング更新は強制しません。
+- Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。
+- GPU Skin Cache または Mesh Deformer の位置バッファが必要です。インラインスキニング、CPU スキニング、Nanite メッシュは対象外です。キャッシュが使えない場合、影を消して次の取得機会を待ちます。
+- 検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.` を実行します。
+
+## 実装箇所
+
+- `Source/VRM4URender/Public/VrmMeshShadowCaptureComponent.h` と `Private/VrmMeshShadowCaptureComponent.cpp` がアタッチ親の解決、投影設定、出力の所有とビューごとの更新を担当します。
+- `Source/VRM4URender/Private/VrmMeshShadowCaptureRenderer.h` と `VrmMeshShadowCaptureRenderer.cpp` が現在の LOD の変形済み頂点を取得し、対象セクションを選びます。
+- `Shaders/Private/VrmMeshShadowCapture.usf` が組み込み用、`VrmMeshShadowCaptureMaterial.usf` が親または指定マテリアル用です。
+- `Source/VRM4URender/Private/VrmShadowAtlas.h` と `VrmShadowAtlas.cpp` に投影情報の共通出力処理があります。ローカル影は投影種別 6、タイル数 1 です。
+- `Shaders/Private/VrmShadowAtlas.ush` が参照関数、`VrmShadowMask.usf` が画面空間のマスク計算です。
+- `Source/VRM4URender/Private/VrmMeshShadowCaptureTest.cpp` と `VrmShadowAtlasTest.cpp` が自動テストです。
+
+### 参照した UE 5.8 ソース
+
+以下は `Engine/Source/Runtime/` からの相対パスです。
+
+- `Engine/Classes/Components/SkinnedMeshComponent.h`、`Engine/Classes/Components/SceneComponent.h`、`Engine/Private/Components/PoseableMeshComponent.cpp`
+- `Engine/Public/SkeletalMeshDeformerHelpers.h`、`Engine/Private/SkeletalMeshDeformerHelpers.cpp`、`Engine/Public/CachedGeometry.h`、`Engine/Public/SkeletalRenderPublic.h`
+- `Engine/Private/SkeletalRenderGPUSkin.cpp`、`Engine/Private/GPUSkinCache.cpp`、`Engine/Private/SkeletalMeshSceneProxy.cpp`、`Engine/Private/LocalVertexFactory.cpp`
+- `Engine/Public/SceneViewExtension.h`、`Renderer/Private/SceneRenderBuilder.cpp`、`Renderer/Private/DeferredShadingRenderer.cpp`
+- `Renderer/Public/MeshMaterialShader.h`、`Renderer/Public/MeshPassProcessor.inl`、`Renderer/Private/ShadowDepthRendering.cpp`、`Engine/Private/Materials/MaterialShared.cpp`
+- `RenderCore/Public/RenderGraphBuilder.h`、`Engine/Classes/Engine/TextureRenderTarget2D.h`、`Engine/Public/Materials/MaterialInstanceDynamic.h`
+
+描画とマテリアルの参考にしたファイルは `Engine/Shaders/Private/DepthOnlyPixelShader.usf`、`Engine/Shaders/Private/MaterialTemplate.ush`、`Engine/Plugins/Runtime/nDisplay/Shaders/Private/UVLightCardShaders.usf`、`Engine/Plugins/Runtime/HairStrands/Source/HairStrandsCore/Private/GroomManager.cpp` です。
