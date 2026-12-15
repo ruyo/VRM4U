@@ -13,6 +13,7 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionPixelNormalWS.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/StaticMeshActor.h"
@@ -44,7 +45,6 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		Shadow->SetRelativeLocation(Bounds.Origin - FVector(300,0,0));
 		Shadow->OrthoWidth = Bounds.SphereRadius * 2;
 		Shadow->FarPlane = 600;
-		Shadow->bUpdateWhenNotRendered = true;
 		Shadow->RegisterComponent();
 		return Shadow;
 	};
@@ -52,6 +52,8 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	auto* B = MakeShadow(true);
 	if (!TestNotNull(TEXT("Auto depth"), A->ShadowDepth.Get()) || !TestNotNull(TEXT("Auto projection"), B->ShadowProjectionData.Get())) return false;
 	TestEqual(TEXT("Default resolution"), A->ShadowDepth->SizeX, 1024);
+	TestTrue(TEXT("Capture every frame is enabled"), A->bCaptureEveryFrame && B->bCaptureEveryFrame);
+	TestTrue(TEXT("Update without recent rendering is enabled"), A->bUpdateWhenNotRendered && B->bUpdateWhenNotRendered);
 	TestTrue(TEXT("Per-component depth"), A->ShadowDepth != B->ShadowDepth);
 	TestTrue(TEXT("Per-component projection"), A->ShadowProjectionData != B->ShadowProjectionData);
 	TestEqual(TEXT("Default R32f format"), A->ShadowDepth->GetFormat(), PF_R32_FLOAT);
@@ -106,7 +108,6 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		TestTrue(TEXT("Projection origin follows parent"), FMath::IsNearlyEqual(double(Rows[7].G + Rows[8].G), Shadow->GetComponentLocation().Y, 0.001));
 		TestTrue(TEXT("Parent has depth coverage"), Coverage(Shadow) > 0);
 	}
-	B->bCaptureEveryFrame = false;
 	auto* OriginalParent = B->GetAttachParent();
 	const int32 DirectCoverage = Coverage(B);
 	TestTrue(TEXT("Nest poseable under skeletal mesh"), OriginalParent->AttachToComponent(A->GetAttachParent(), FAttachmentTransformRules::KeepWorldTransform));
@@ -120,7 +121,7 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Capture();
 	TestEqual(TEXT("Nearest mesh retains direct coverage"), Coverage(B), DirectCoverage);
 
-	// Move only the ancestor, without explicitly requesting a new single-shot capture.
+	// Move only the ancestor, without explicitly requesting a refresh.
 	TestTrue(TEXT("Move pivot to skeletal mesh"), Pivot->AttachToComponent(A->GetAttachParent(), FAttachmentTransformRules::KeepRelativeTransform));
 	Capture();
 	const auto MovedRows = Read(B->ShadowProjectionData);
@@ -132,7 +133,7 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	TestEqual(TEXT("Missing mesh ancestor clears projection"), Read(B->ShadowProjectionData)[0].R, 0.f);
 	TestTrue(TEXT("Reattach pivot to poseable"), Pivot->AttachToComponent(OriginalParent, FAttachmentTransformRules::KeepRelativeTransform));
 	Capture();
-	TestEqual(TEXT("Restored mesh refreshes single-shot capture"), Coverage(B), DirectCoverage);
+	TestEqual(TEXT("Restored mesh refreshes the capture"), Coverage(B), DirectCoverage);
 	OriginalParent->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
 	const int32 FullCoverage = Coverage(A);
 	A->MaterialSlots = {FName(TEXT("MissingSlot"))};
@@ -157,7 +158,6 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	const int32 HairCoverage = Coverage(A);
 	TestTrue(TEXT("One slot draws a subset"), HairCoverage > 0 && HairCoverage < FullCoverage);
 	A->MaterialSlots.Reset();
-	A->bCaptureEveryFrame = false;
 	if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
 	A->MaterialMode = EVrmMeshShadowCaptureMaterialMode::ParentMaterials;
 	A->CaptureShadow();
@@ -214,16 +214,21 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Sample->OutputType = CMOT_Float3;
 	Sample->Code = FString::Printf(TEXT("float3 P = float3(%.9f, %.9f, %.9f); ")
 		TEXT("int2 xy = int2(Parameters.SvPosition.xy); ")
-		TEXT("if (all(xy == 128)) return float3(VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P+float3(2,0,0), 0.1, false), ")
-		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), 0.1, true, 1), ")
+		TEXT("float3 behind = P + float3(2,0,0); ")
+		TEXT("if (all(xy == int2(129,128))) return float3(")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, -NormalWS, 0.1, false, 0), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, float3(0,1,0), 0.1, true, 1), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, -NormalWS, 0.1, true, 4)); ")
+		TEXT("if (all(xy == 128)) return float3(VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, NormalWS, 0.1, false, 0), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), NormalWS, 0.1, true, 1), ")
 		TEXT("VrmSampleShadowMask(ShadowDepth, float2(%.9f, %.9f)).r); ")
 		// Compare both paths over the silhouette and beyond the projection. Subpixel offsets exercise PCF.
 		TEXT("float2 uv = (float2(xy) + float2(0.25, 0.75) - 128) / 224.0; ")
 		TEXT("P = float3(%.9f, %.9f, %.9f) + float3(550, uv.x * %.9f, -uv.y * %.9f); ")
 		TEXT("int q = xy.x %% 5; ")
-		TEXT("float a = VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, q); ")
+		TEXT("float a = VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, NormalWS, 0.1, true, q); ")
 		TEXT("float b = VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, q); ")
-		TEXT("return float3(a, b, VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, 2));"),
+		TEXT("return float3(a, b, VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, NormalWS, 0.1, true, 2));"),
 		Hit.X, Hit.Y, Hit.Z, U, V, A->GetComponentLocation().X, A->GetComponentLocation().Y,
 		A->GetComponentLocation().Z, A->OrthoWidth, A->OrthoWidth);
 	Sample->Inputs.Reset();
@@ -237,6 +242,12 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		Input.InputName = Name;
 		Input.Input.Connect(0, Texture);
 	}
+	// The receiver cube faces -X, toward the projector. Exercise the actual material normal input.
+	auto* Normal = NewObject<UMaterialExpressionPixelNormalWS>(Material);
+	Material->GetExpressionCollection().AddExpression(Normal);
+	auto& NormalInput = Sample->Inputs.AddDefaulted_GetRef();
+	NormalInput.InputName = TEXT("NormalWS");
+	NormalInput.Input.Connect(0, Normal);
 	Material->SetShadingModel(MSM_Unlit);
 	Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Sample);
 	Material->PostEditChange();
@@ -260,11 +271,14 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		Capture();
 		const auto Colors = Read(View->TextureTarget);
 		if (!TestEqual(TEXT("Receiver dimensions"), Colors.Num(), 256*256)) return FLinearColor::Black;
+		const auto& Rejected = Colors[128*256+129];
+		TestTrue(TEXT("Back-facing and tangent receivers stay lit with and without PCF"),
+			Rejected.R > 0.99f && Rejected.G > 0.99f && Rejected.B > 0.99f);
 		int32 Mismatches = 0;
 		int32 Partial[5] = {};
 		for (int32 I = 0; I < Colors.Num(); ++I)
 		{
-			if (I == 128*256+128) continue;
+			if (I == 128*256+128 || I == 128*256+129) continue;
 			const auto& Pixel = Colors[I];
 			const int32 Quality = (I % 256) % 5;
 			if (!FMath::IsNearlyEqual(Pixel.R, Pixel.G, 0.001f) ||

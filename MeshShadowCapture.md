@@ -7,12 +7,12 @@ UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加の�
 1. Blueprint で、描画対象のメッシュの子孫に Vrm Mesh Shadow Capture を配置します。間に Scene Component を複数挟めます。アタッチ階層を上にたどり、最初に見つかった Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh を描画します。対象がなければ深度と投影情報をクリアします。
 2. メッシュの直下にあるコンポーネントの親ソケットに頭ボーンを指定します。投影の位置と向きは Vrm Mesh Shadow Capture 自身で決まり、ローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
 3. Material Slots に前髪の**スロット名**を指定します。空配列はすべてのスロット、存在しない名前だけの配列は描画なしです。前髪と後ろ髪が同じスロットの場合は同時に描画されます。
-4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position を WorldPosition につなぎます。
+4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position の XYZ を WorldPosition に、PixelNormalWS を NormalWS につなぎます。
 5. Custom ノードの Include File Paths に `/VRM4UShaders/Private/VrmShadowAtlas.ush` を追加し、出力を Float 1 にします。
 6. BeginPlay で顔の Dynamic Material Instance を作り、コンポーネントの Apply To Material に渡します。複数の顔マテリアルにはそれぞれ設定します。RT の参照先を切り替えたときは再設定します。
 
 ```hlsl
-return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 0.2, true, 2);
+return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, NormalWS, 0.2, true, 2);
 ```
 
 ### 影の取得元に合わせた関数の選択
@@ -23,7 +23,7 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 
 | 通常ライト、VSM、または取得元を切り替える場合 | `VrmSampleShadowMap` |
 | 画面空間の RT_ShadowMask | `VrmSampleShadowMask` |
 
-`VrmSampleMeshShadowMap` は1枚全体を使う平行投影専用です。投影種別の判定、カスケードの探索、透視除算を省き、投影行列と原点の計6か所を読みます。通常ライトのアトラスには使用できません。`VrmSampleShadowMap` は従来どおり両方の投影に対応します。どちらも同じ引数を使います。フィルタ品質を固定する場合は、上の例のように最後の2引数を定数で指定します。
+`VrmSampleMeshShadowMap` は1枚全体を使う平行投影専用です。受け側のピクセルシェーダーで投影行列の3行から投影元の方向を求めます。法線との内積が 0 以下の面は明部（1）を返します。投影元を向いた面では残りの行と原点を合わせて計6か所を読み、深度を比較します。通常ライトのアトラスには使用できません。`VrmSampleShadowMap` は従来どおり両方の投影に対応します。Mesh Shadow 専用関数では第4引数の NormalWS が必須です。古い Bias が法線に暗黙変換されないよう、7引数すべてを指定してください。汎用関数の引数は従来どおりです。フィルタ品質を固定する場合は、上の例のように最後の2引数を定数で指定します。
 
 結果は明部が 1、影が 0 です。影の強さは `1 - Visibility` に顔側のマスクや強度を掛けて調整します。範囲外と無効な投影は明部になります。
 
@@ -31,9 +31,10 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 
 | --- | --- |
 | ShadowDepth, ShadowProjectionData | 同じコンポーネントの深度と投影情報の2枚 |
 | WorldPosition | 絶対ワールド座標 |
-| Bias | 深度比較のバイアス。cm、既定 0.5 |
-| usePCF | 既定 true。false では1点比較 |
-| qualityOverride | 既定 0 で出力側の品質を使用。1 は1点、2～4 はフィルタ範囲を拡大 |
+| NormalWS | 影を受ける面のワールド空間の法線（PixelNormalWS）。Mesh Shadow 専用関数のみ |
+| Bias | 深度比較のバイアス。単位は cm。例では 0.2 |
+| usePCF | true でフィルタ有効、false で1点比較 |
+| qualityOverride | 0 で出力側の品質を使用。1 は1点、2～4 はフィルタ範囲を拡大 |
 
 画面空間の RT_ShadowMask だけは別関数です。Custom ノードの出力を Float 3 にし、Texture Object と ScreenPosition の ViewportUV を渡します。
 
@@ -56,7 +57,8 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 ## 出力と更新
 
 - 1コンポーネントにつき ShadowDepth（既定 1024×1024、R32f、手前ほど大きい正規化深度）と ShadowProjectionData（10×64、RGBA32f）を自動生成します。手動で RT を指定すると指定サイズ・形式に初期化します。別の出力や別キャラと同じ RT を共有しないでください。
-- Capture Every Frame を無効にすると、初回と Capture Shadow 呼び出し時に更新します。中間のコンポーネントを付け替えて対象メッシュが変わったときも自動更新します。実際の描画は次の対応ビューの BasePass 前です。Update When Not Rendered は親の可視履歴による更新抑制を解除します。親自身のスキニング更新は強制しません。
+- Capture Every Frame と Update When Not Rendered は通常描画・MRQ ともに常時オンです。親メッシュの描画履歴にかかわらず、毎フレーム最初の対応ビューの BasePass 前に更新します。親自身のアニメーションやスキニング更新は強制しません。
+- 同じフレーム内の複数ビューでは結果を共有します。対象メッシュが変わったときや Capture Shadow を呼んだときは同じフレーム内でも再取得します。影の出力を止めるには Enabled をオフにします。
 - Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。
 - GPU Skin Cache または Mesh Deformer の位置バッファが必要です。インラインスキニング、CPU スキニング、Nanite メッシュは対象外です。キャッシュが使えない場合、影を消して次の取得機会を待ちます。
 - 検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.` を実行します。

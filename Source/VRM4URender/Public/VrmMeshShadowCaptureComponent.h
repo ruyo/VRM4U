@@ -69,11 +69,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings", meta=(ClampMin="1", ClampMax="4"))
 	int32 PCFQuality = 2;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings")
+	/** Always refresh on the first eligible view of each frame while enabled. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, DuplicateTransient, Category="Capture Settings")
 	bool bCaptureEveryFrame = true;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Capture Settings")
-	bool bUpdateWhenNotRendered = false;
+	/** Always ignore the mesh's recent render history. This does not force mesh animation or skinning. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, DuplicateTransient, Category="Capture Settings")
+	bool bUpdateWhenNotRendered = true;
 
 	/** Optional dedicated output. Reinitialized to linear R32f, Resolution x Resolution. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Output")
@@ -96,7 +98,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Debug")
 	bool bPreviewShadowDepth = false;
 
-	/** Request one capture on the next rendered view, including when Capture Every Frame is off. */
+	/** Request a refresh on the next rendered view, even if already captured this frame. */
 	UFUNCTION(BlueprintCallable, Category="Mesh Shadow Capture")
 	void CaptureShadow();
 

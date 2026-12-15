@@ -100,16 +100,23 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPositi
 
 // MeshShadowCapture only: one dense orthographic reversed-Z map covering the whole texture.
 // The capture clears the matrix to zero when disabled. Its last W is 1 for a valid projection.
-float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, float3 WorldPosition, float Bias = 0.5, bool usePCF = true, int qualityOverride = 0)
+// Keep all arguments explicit: an old scalar Bias could otherwise silently splat into NormalWS.
+float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, float3 WorldPosition, float3 NormalWS,
+	float Bias, bool usePCF, int qualityOverride)
 {
-	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
-	float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, 0, 0)).xyz;
 	float3 row0 = Metadata.Load(int3(3, 0, 0)).xyz;
 	float3 row1 = Metadata.Load(int3(4, 0, 0)).xyz;
 	float3 row2 = Metadata.Load(int3(5, 0, 0)).xyz;
+	// Reversed-Z increases toward the projector. Its gradient is -forward / (far - near).
+	float3 dz = float3(row0.z, row1.z, row2.z);
+	[branch]
+	if (dot(NormalWS, dz) <= 0.0) return 1.0;
+
+	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
+	float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, 0, 0)).xyz;
 	float4 offset = Metadata.Load(int3(6, 0, 0));
 	float3 p = relative.x * row0 + relative.y * row1 + relative.z * row2 + offset.xyz;
-	float compareDepth = p.z + max(Bias, 0) * length(float3(row0.z, row1.z, row2.z));
+	float compareDepth = p.z + max(Bias, 0) * length(dz);
 	int quality = usePCF ? (qualityOverride > 0 ? min(qualityOverride, 4) : int(originAndQuality.w)) : 1;
 
 	uint width, height;

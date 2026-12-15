@@ -131,12 +131,12 @@ public:
 				Parent->IsVisible() && C->FarPlane > C->NearPlane && C->OrthoWidth > 0;
 			const bool bRetry = Entry.Retry->Exchange(false);
 			// Reparenting an intermediate component does not notify the capture itself.
-			const bool bForce = C->bRequested || Entry.LastMesh.Get() != Parent || (bRetry && !C->bCaptureEveryFrame);
+			const bool bForce = C->bRequested || Entry.LastMesh.Get() != Parent || bRetry;
 			if (!bForce)
 			{
 				if (!bValid && !C->bHasCapture) continue;
-				if (bValid && C->bHasCapture && (!C->bCaptureEveryFrame || C->LastFrame == GFrameCounter)) continue;
-				if (bValid && C->bHasCapture && !C->bUpdateWhenNotRendered && !Parent->WasRecentlyRendered()) continue;
+				// Share a successful capture across views of the same frame, including MRQ tiles.
+				if (bValid && C->bHasCapture && C->LastFrame == GFrameCounter) continue;
 			}
 
 			VrmMeshShadowCapture::FRequest Request;

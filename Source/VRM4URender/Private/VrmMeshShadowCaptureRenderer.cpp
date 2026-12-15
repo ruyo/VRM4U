@@ -148,7 +148,7 @@ public:
 		if (!Material->TryGetShaders(Types, Batch.VertexFactory->GetType(), Shaders) ||
 			!Shaders.TryGetVertexShader(Pair.VertexShader) || !Shaders.TryGetPixelShader(Pair.PixelShader))
 		{
-			// In editor TryGetShaders queues on-demand compilation. Retry even a single-shot capture.
+			// In editor TryGetShaders queues on-demand compilation. Retry on the next eligible view.
 			Retry.Store(true);
 			return;
 		}
