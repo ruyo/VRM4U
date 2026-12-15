@@ -14,6 +14,7 @@
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionPixelNormalWS.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/StaticMeshActor.h"
@@ -214,21 +215,36 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Sample->OutputType = CMOT_Float3;
 	Sample->Code = FString::Printf(TEXT("float3 P = float3(%.9f, %.9f, %.9f); ")
 		TEXT("int2 xy = int2(Parameters.SvPosition.xy); ")
-		TEXT("float3 behind = P + float3(2,0,0); ")
+		TEXT("FDFVector3 behind = DFPromote(P + float3(2,0,0)); ")
+		TEXT("if (all(xy == int2(130,128))) { float3 grazing = float3(-0.13, sqrt(1-0.13*0.13), 0); ")
+		TEXT("return float3(VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, grazing, 0.1, false, 0), ")
+		TEXT("VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, behind, grazing, 0.1, false, 0), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, 0.1, true, 0)); } ")
+		// Known tilted plane and unit projection, plus a zero-area fallback.
+		TEXT("if (all(xy == int2(131,128))) { float3 u=float3(1,0,0),v=float3(0,1,0),z=float3(0,0,1); ")
+		TEXT("return float3(VrmReceiverSlope(float3(-1,-2,1),u,v,z,float2(4,4)), VrmReceiverSlope(0,u,v,z,1).x); } ")
+		// A 2x1 test tile in the metadata has red depths [1,0]. A negative slope
+		// raises the left tap above the blocker while leaving the right tap lit.
+		TEXT("if (all(xy == int2(132,128))) return float3(")
+		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,0), ")
+		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,float2(-0.2,0)), ")
+		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,float2(0.2,0))); ")
 		TEXT("if (all(xy == int2(129,128))) return float3(")
 		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, -NormalWS, 0.1, false, 0), ")
 		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, float3(0,1,0), 0.1, true, 1), ")
 		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, -NormalWS, 0.1, true, 4)); ")
 		TEXT("if (all(xy == 128)) return float3(VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, NormalWS, 0.1, false, 0), ")
-		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P-float3(2,0,0), NormalWS, 0.1, true, 1), ")
+		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, DFPromote(P-float3(2,0,0)), NormalWS, 0.1, true, 1), ")
 		TEXT("VrmSampleShadowMask(ShadowDepth, float2(%.9f, %.9f)).r); ")
 		// Compare both paths over the silhouette and beyond the projection. Subpixel offsets exercise PCF.
 		TEXT("float2 uv = (float2(xy) + float2(0.25, 0.75) - 128) / 224.0; ")
 		TEXT("P = float3(%.9f, %.9f, %.9f) + float3(550, uv.x * %.9f, -uv.y * %.9f); ")
 		TEXT("int q = xy.x %% 5; ")
-		TEXT("float a = VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, NormalWS, 0.1, true, q); ")
-		TEXT("float b = VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, P, 0.1, true, q); ")
-		TEXT("return float3(a, b, VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, P, NormalWS, 0.1, true, 2));"),
+		TEXT("FDFVector3 samplePos = DFPromote(P); ")
+		TEXT("if (ShadowProjectionData.Load(int3(7,0,0)).y > 1.e6) samplePos = DFAdd(samplePos, MakeDFVector3(float3(0,10000000,0),float3(0,0.375,0))); ")
+		TEXT("float a = VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, samplePos, NormalWS, 0.1, true, q); ")
+		TEXT("float b = VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, samplePos, NormalWS, 0.1, true, q); ")
+		TEXT("return float3(a, b, VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, samplePos, NormalWS, 0.1, true, 2));"),
 		Hit.X, Hit.Y, Hit.Z, U, V, A->GetComponentLocation().X, A->GetComponentLocation().Y,
 		A->GetComponentLocation().Z, A->OrthoWidth, A->OrthoWidth);
 	Sample->Inputs.Reset();
@@ -248,6 +264,11 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	auto& NormalInput = Sample->Inputs.AddDefaulted_GetRef();
 	NormalInput.InputName = TEXT("NormalWS");
 	NormalInput.Input.Connect(0, Normal);
+	auto* Position = NewObject<UMaterialExpressionWorldPosition>(Material);
+	Material->GetExpressionCollection().AddExpression(Position);
+	auto& PositionInput = Sample->Inputs.AddDefaulted_GetRef();
+	PositionInput.InputName = TEXT("WorldPosition");
+	PositionInput.Input.Connect(0, Position);
 	Material->SetShadingModel(MSM_Unlit);
 	Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Sample);
 	Material->PostEditChange();
@@ -274,11 +295,24 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		const auto& Rejected = Colors[128*256+129];
 		TestTrue(TEXT("Back-facing and tangent receivers stay lit with and without PCF"),
 			Rejected.R > 0.99f && Rejected.G > 0.99f && Rejected.B > 0.99f);
+		const auto& Fade = Colors[128*256+130];
+		const float ExpectedFade = bEnabled ? 0.5f : 1.f;
+		TestTrue(TEXT("Both samplers fade at grazing incidence and the real LWC input outside the frustum stays lit"),
+			FMath::IsNearlyEqual(Fade.R, ExpectedFade, 0.002f) && FMath::IsNearlyEqual(Fade.G, ExpectedFade, 0.002f) && Fade.B > 0.99f);
+		const auto& Slope = Colors[128*256+131];
+		TestTrue(TEXT("Receiver plane slopes and degenerate fallback"),
+			FMath::IsNearlyEqual(Slope.R, 0.25f, 0.001f) && FMath::IsNearlyEqual(Slope.G, 0.5f, 0.001f) && Slope.B < 0.001f);
+		if (bEnabled)
+		{
+			const auto& Corrected = Colors[128*256+132];
+			TestTrue(TEXT("Signed receiver correction is applied per PCF tap"),
+				FMath::IsNearlyEqual(Corrected.R, 0.5f, 0.002f) && Corrected.G > 0.99f && FMath::IsNearlyEqual(Corrected.B, 0.5f, 0.002f));
+		}
 		int32 Mismatches = 0;
 		int32 Partial[5] = {};
 		for (int32 I = 0; I < Colors.Num(); ++I)
 		{
-			if (I == 128*256+128 || I == 128*256+129) continue;
+			if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 132) continue;
 			const auto& Pixel = Colors[I];
 			const int32 Quality = (I % 256) % 5;
 			if (!FMath::IsNearlyEqual(Pixel.R, Pixel.G, 0.001f) ||
@@ -302,6 +336,54 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	TestTrue(TEXT("Disabled returns full visibility"), Off.R > 0.99f && Off.G > 0.99f);
 	TestTrue(TEXT("Receiver in shadow behind caster, lit in front"), On.R < 0.01f && On.G > 0.99f);
 	TestTrue(TEXT("Mask function samples viewport UV"), FMath::IsNearlyEqual(On.B, Depth[Index].R, 0.005f));
+
+	// Compare the gather shader against individual point reads and separable tent weights.
+	const auto NearPixels = Read(View->TextureTarget);
+	if (!TestEqual(TEXT("Near readback size"), NearPixels.Num(), 256 * 256)) return false;
+	int32 TentErrors = 0;
+	for (int32 Y = 16; Y < 240; ++Y)
+	{
+		for (int32 X = 16; X < 240; ++X)
+		{
+			const int32 Radius = X % 5 - 1;
+			if (Radius < 2 || (Y == 128 && X >= 128 && X <= 132)) continue;
+			const float UTexel = (X + 0.25f - 16) * (256.f / 224.f) - 0.5f;
+			const float VTexel = (Y + 0.75f - 16) * (256.f / 224.f) - 0.5f;
+			float Lit = 0, Total = 0;
+			for (int32 J = 1 - Radius; J <= Radius; ++J)
+			{
+				for (int32 I = 1 - Radius; I <= Radius; ++I)
+				{
+					const int32 TX = FMath::FloorToInt(UTexel) + I, TY = FMath::FloorToInt(VTexel) + J;
+					if (TX < 0 || TY < 0 || TX >= 256 || TY >= 256) continue;
+					const float Weight = (Radius - FMath::Abs(TX - UTexel)) * (Radius - FMath::Abs(TY - VTexel));
+					Total += Weight;
+					if (Depth[TY*256+TX].R <= 1.f - 549.9f / A->FarPlane) Lit += Weight;
+				}
+			}
+			if (!FMath::IsNearlyEqual(NearPixels[Y*256+X].R, Lit / Total, 0.002f)) ++TentErrors;
+		}
+	}
+	TestEqual(TEXT("Tent matches reference at qualities 3 and 4"), TentErrors, 0);
+
+	// Shift the projector, caster and probes together by 100 km plus a sub-float offset.
+	Parent->SetWorldLocation(FVector(0, 10000000.375, 0));
+	A->CaptureShadow();
+	Capture();
+	const auto FarPixels = Read(View->TextureTarget);
+	if (!TestEqual(TEXT("Far readback size"), FarPixels.Num(), NearPixels.Num())) return false;
+	const auto FarRows = Read(A->ShadowProjectionData);
+	if (!TestEqual(TEXT("Far projection size"), FarRows.Num(), 640)) return false;
+	TestTrue(TEXT("The far capture ran at the translated origin"),
+		FMath::IsNearlyEqual(double(FarRows[7].G) + double(FarRows[8].G), A->GetComponentLocation().Y, 0.001));
+	int32 Drift = 0;
+	for (int32 I = 0; I < FarPixels.Num(); ++I)
+	{
+		if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 132) continue;
+		if (!FMath::IsNearlyEqual(NearPixels[I].R, FarPixels[I].R, 0.002f) ||
+			!FMath::IsNearlyEqual(NearPixels[I].G, FarPixels[I].G, 0.002f)) ++Drift;
+	}
+	TestEqual(TEXT("Large-world translation preserves both shadow silhouettes"), Drift, 0);
 	return true;
 }
 #endif

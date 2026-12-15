@@ -23,7 +23,7 @@ float CubeDepthRounding;
 int Quality;
 float3 ViewDirection;
 
-#if MASK_SOURCE == 1 || MASK_SOURCE == 2
+#if MASK_SOURCE == 1 || MASK_SOURCE == 2 || USE_CAPTURE_ATLAS
 // Use the closer depth on each axis to avoid fitting a plane across a silhouette.
 float3 ReceiverTangent(int2 pixel, int2 step, float z, float3 position)
 {
@@ -38,6 +38,9 @@ float3 ReceiverTangent(int2 pixel, int2 step, float z, float3 position)
 	return SvPositionToTranslatedWorld(float4(neighbor + 0.5, useLeft ? zl : zh, 1)) - position;
 }
 
+#endif
+
+#if MASK_SOURCE == 1 || MASK_SOURCE == 2
 float2 ReceiverDepthSlope(float3 normal, float3 gradU, float3 gradV, float3 gradZ)
 {
 	float3 vCrossN = cross(gradV, normal);
@@ -212,7 +215,6 @@ Texture2D DepthAtlas;
 Texture2D Metadata;
 float3 AtlasHardChannels;
 float3 AtlasFilteredChannels;
-float3 WorldOrigin;
 
 float4 ResolvePS(float4 position : SV_Position) : SV_Target0
 {
@@ -224,11 +226,16 @@ float4 ResolvePS(float4 position : SV_Position) : SV_Target0
 	float z = ReceiverDepth.Load(int3(pixel,0));
 	if (z > 0)
 	{
-		float3 world = (SvPositionToTranslatedWorld(float4(pixel+0.5,z,1)) - View.TranslatedWorldCameraOrigin) + WorldOrigin;
+		float3 translated = SvPositionToTranslatedWorld(float4(pixel+0.5,z,1));
+		float3 relative = translated - View.TranslatedWorldCameraOrigin;
+		float3 plane = cross(ReceiverTangent(pixel, int2(1,0), z, translated),
+			ReceiverTangent(pixel, int2(0,1), z, translated));
+		// Tangents can use either neighbor. Orient their cross product toward the camera.
+		float3 normal = dot(plane, relative) > 0 ? -plane : plane;
 		if (any(AtlasHardChannels))
-			mask = lerp(mask,VrmSampleShadowMap(DepthAtlas,Metadata,world,0.5,false).xxx,AtlasHardChannels);
+			mask = lerp(mask,VrmSampleRelativeShadowMap(DepthAtlas,Metadata,relative,normal,plane,0.5,1).xxx,AtlasHardChannels);
 		if (any(AtlasFilteredChannels))
-			mask = lerp(mask,VrmSampleShadowMap(DepthAtlas,Metadata,world,0.5,true).xxx,AtlasFilteredChannels);
+			mask = lerp(mask,VrmSampleRelativeShadowMap(DepthAtlas,Metadata,relative,normal,plane,0.5,int(Metadata.Load(int3(7,0,0)).w)).xxx,AtlasFilteredChannels);
 	}
 #endif
 	return float4(mask,1);

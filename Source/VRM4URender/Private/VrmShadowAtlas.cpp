@@ -444,7 +444,6 @@ class FMaskResolvePS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, Metadata)
 		SHADER_PARAMETER(FVector3f, AtlasHardChannels)
 		SHADER_PARAMETER(FVector3f, AtlasFilteredChannels)
-		SHADER_PARAMETER(FVector3f, WorldOrigin)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 };
@@ -568,7 +567,6 @@ static void DrawMask(FPostOpaqueRenderParameters& Params, const FRequest& Reques
 	P->Denominator = Denominator;
 	P->AtlasHardChannels = MaskChannels(Request.AtlasChannels & ~Request.PCFChannels);
 	P->AtlasFilteredChannels = MaskChannels(Request.AtlasChannels & Request.PCFChannels);
-	P->WorldOrigin = FVector3f(View.ViewMatrices.GetViewOrigin());
 	if (bUseAtlas)
 	{
 		P->DepthAtlas = RegisterExternalTexture(Graph,Request.Depth->GetRenderTargetTexture(),TEXT("VRM.ShadowDepth"));

@@ -44,8 +44,9 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 	SunComponent->SetMobility(EComponentMobility::Movable);
 	SunComponent->SetDynamicShadowDistanceMovableLight(2000);
 	SunComponent->ComponentTags.Add(TEXT("AtlasSun"));
-	auto* Spot = World->SpawnActor<ASpotLight>(FVector(0,0,150), FRotator(-18,0,0));
+	auto* Spot = World->SpawnActor<ASpotLight>(FVector(0,0,150), FRotator::ZeroRotator);
 	Spot->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+	Spot->SetActorLocationAndRotation(Spot->GetActorLocation(), (Cube->GetActorLocation() - Spot->GetActorLocation()).Rotation());
 
 	auto* Point = World->SpawnActor<APointLight>(FVector(370,-100,150), FRotator::ZeroRotator);
 	Point->GetLightComponent()->SetMobility(EComponentMobility::Movable);
@@ -127,7 +128,11 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 	Material->GetExpressionCollection().AddExpression(Sample);
 	Sample->IncludeFilePaths.Add(TEXT("/VRM4UShaders/Private/VrmShadowAtlas.ush"));
 	Sample->OutputType = CMOT_Float3;
-	Sample->Code = TEXT("return float3(VrmSampleShadowMap(DepthAtlas, Projections, float3(400,0,0), 0.05), VrmSampleShadowMap(DepthAtlas, Projections, float3(400,220,0), 0.05), VrmSampleShadowMap(DepthAtlas, Projections, float3(400,(Parameters.SvPosition.x-128)*2+60,0), 0.05));");
+	Sample->Code = TEXT("float3 n = float3(0,0,1); FDFVector3 center = DFPromote(float3(400,0,0)); ")
+		TEXT("if (Parameters.SvPosition.y < 1) n = -n; ")
+		TEXT("return float3(VrmSampleShadowMap(DepthAtlas, Projections, center, n, 0.05, true, 0), ")
+		TEXT("VrmSampleShadowMap(DepthAtlas, Projections, DFPromote(float3(400,220,0)), n, 0.05, true, 0), ")
+		TEXT("VrmSampleShadowMap(DepthAtlas, Projections, DFPromote(float3(400,(Parameters.SvPosition.x-128)*2+60,0)), n, 0.05, true, 0));");
 	Sample->Inputs.Reset();
 	for (FName Name : { FName(TEXT("DepthAtlas")), FName(TEXT("Projections")) })
 	{
@@ -177,6 +182,7 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 		PartialPixels = 0;
 		if (Pixels.Num() == 256*256)
 		{
+			TestTrue(TEXT("Back-facing atlas receiver stays lit"), Pixels[128].R > 0.99f);
 			for (int32 X = 80; X < 176; ++X)
 			{
 				const float Sample = Pixels[128*256 + X].B;
@@ -201,6 +207,14 @@ bool FVrmShadowAtlasTest::RunTest(const FString&)
 			if (Quality >= 2) TestTrue(TEXT("PCF produces partial visibility across the caster edge"), PartialPixels > 0);
 		}
 	}
+	// Test the light ray reconstructed at the receiver for perspective and cube projections.
+	Capture->ShadowLightSelection = EVrmShadowLightSelection::Component;
+	Capture->TargetLightComponent = Spot->GetLightComponent();
+	const auto SpotProbe = SampleViews();
+	TestTrue(TEXT("Front-facing receiver sees spot shadow"), SpotProbe.R < 0.1f);
+	Capture->TargetLightComponent = Point->GetLightComponent();
+	TestTrue(TEXT("Front-facing receiver sees point shadow"), SampleViews().R < 0.1f);
+	Capture->ShadowLightSelection = EVrmShadowLightSelection::AutoDirectional;
 	const FLinearColor Before = SampleViews();
 	auto* AutoProjection = Capture->ShadowProjectionData.Get();
 	auto* AssignedProjection = NewObject<UTextureRenderTarget2D>(GetTransientPackage());

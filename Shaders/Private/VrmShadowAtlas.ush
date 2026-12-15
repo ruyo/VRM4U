@@ -1,8 +1,9 @@
 #pragma once
 
-// Bilinear box PCF. A 1/3/5-texel kernel covers a 2/4/6-texel footprint.
+// Shadow atlas and mesh captures use a separable tent over a 2/4/6-texel footprint.
+// The native 2D mask path retains box filtering. Unmapped atlas samples stay excluded.
 float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float2 uv,
-	float compareDepth, bool reversedZ, int quality, bool dense = false)
+	float compareDepth, bool reversedZ, int quality, bool dense = false, bool tent = false, float2 depthPerTexel = 0)
 {
 	int2 center = min(int2(uv * tileSize), tileSize - 1);
 	if (quality <= 1) // Includes metadata from captures made before PCF was added.
@@ -33,14 +34,27 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 			if (!dense && all(lane >= 0) && all(lane <= 1) && depths[(lane.x & 1) + 2 * (lane.y & 1)] < 0)
 				return -1; // Unmapped center: try the next coarser projection.
 
-			float2 wx = float2(x == 0 ? 1 - fraction.x : 1, x + 1 == last ? fraction.x : 1);
-			float2 wy = float2(y == 0 ? 1 - fraction.y : 1, y + 1 == last ? fraction.y : 1);
 			int2 bx = block.x + int2(0, 1), by = block.y + int2(0, 1);
+			float2 wx, wy;
+			float4 tapDepth = compareDepth;
+			if (tent)
+			{
+				float2 dx = float2(bx) - texel.x;
+				float2 dy = float2(by) - texel.y;
+				wx = max(0.0, radius + 1.0 - abs(dx));
+				wy = max(0.0, radius + 1.0 - abs(dy));
+				tapDepth = saturate(compareDepth + dx.xyxy * depthPerTexel.x + dy.xxyy * depthPerTexel.y);
+			}
+			else
+			{
+				wx = float2(x == 0 ? 1 - fraction.x : 1, x + 1 == last ? fraction.x : 1);
+				wy = float2(y == 0 ? 1 - fraction.y : 1, y + 1 == last ? fraction.y : 1);
+			}
 			wx *= (bx >= 0) * (bx < tileSize.x);
 			wy *= (by >= 0) * (by < tileSize.y);
 			float4 weights = wx.xyxy * wy.xxyy;
 			if (!dense) weights *= (depths >= 0);
-			float4 lit = reversedZ ? compareDepth >= depths : compareDepth <= depths;
+			float4 lit = reversedZ ? tapDepth >= depths : tapDepth <= depths;
 			visibleWeight += dot(weights, lit);
 			validWeight += dot(weights, float4(1,1,1,1));
 		}
@@ -48,9 +62,38 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 	return validWeight > 0 ? saturate(visibleWeight / validWeight) : -1;
 }
 
-// Material Custom node include: /VRM4UShaders/Private/VrmShadowAtlas.ush
-// Both inputs are Texture Objects. Position is absolute world space, bias is in world centimeters.
-float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPosition, float Bias = 0.5, bool usePCF = true, int qualityOverride = 0)
+// The normal used for shading may include a normal map. Derive the actual receiver
+// plane from position instead, before any per-pixel projection or cascade branches.
+float3 VrmReceiverPlane(FDFVector3 position)
+{
+	return cross(DFDdxDemote(position), DFDdyDemote(position));
+}
+
+// Change in receiver depth per shadow texel. This also handles a perspective projection
+// when the supplied gradients include the quotient rule and the tile crop.
+float2 VrmReceiverSlope(float3 plane, float3 gradU, float3 gradV, float3 gradZ, float2 size)
+{
+	float3 vCrossN = cross(gradV, plane);
+	float det = dot(gradU, vCrossN);
+	float2 scale = float2(length(gradU), length(gradV));
+	if (abs(det) <= 1.e-5 * scale.x * scale.y * length(plane)) return 0;
+	float2 slope = float2(dot(gradZ, vCrossN), dot(gradZ, cross(plane, gradU))) / det;
+	// Bound the extrapolation for nearly edge-on triangles.
+	float2 limit = 4.0 * length(gradZ) / max(scale, 1.e-12);
+	return clamp(slope, -limit, limit) / size;
+}
+
+// Unit-independent smooth fade between grazing incidence and ~75 degrees.
+float VrmShadowFacing(float3 normal, float3 toLight)
+{
+	float cosine = dot(normal, toLight) * rsqrt(max(dot(normal, normal) * dot(toLight, toLight), 1.e-36));
+	return smoothstep(0.0, 0.26, cosine);
+}
+
+// All tiles in a capture share the same origin. The screen-space resolve already
+// has camera-relative coordinates, so it can skip the absolute-position round trip.
+float VrmSampleRelativeShadowMap(Texture2D Atlas, Texture2D Metadata, float3 relative,
+	float3 normal, float3 plane, float Bias, int quality)
 {
 	float4 header = Metadata.Load(int3(0, 0, 0));
 	uint count = min((uint)header.x, 64u);
@@ -59,11 +102,7 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPositi
 	bool haveCascade = false;
 	for (uint tile = 0; tile < count; ++tile)
 	{
-		float4 info = Metadata.Load(int3(0, tile, 0));
-		float4 cell = Metadata.Load(int3(1, tile, 0));
-		float4 crop = Metadata.Load(int3(2, tile, 0));
-		float4 originAndQuality = Metadata.Load(int3(7, tile, 0));
-		float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, tile, 0)).xyz;
+		float4 info = tile == 0 ? header : Metadata.Load(int3(0, tile, 0));
 		float4 directionAndFade = Metadata.Load(int3(9, tile, 0));
 		float viewDepth = dot(relative, directionAndFade.xyz);
 		bool cascade = info.y == 1;
@@ -71,17 +110,34 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPositi
 		float4 row0 = Metadata.Load(int3(3,tile,0)), row1 = Metadata.Load(int3(4,tile,0)), row2 = Metadata.Load(int3(5,tile,0));
 		float4 p = relative.x * row0 + relative.y * row1 + relative.z * row2 + Metadata.Load(int3(6,tile,0));
 		if (p.w <= 0) continue;
-		float2 uv = (p.xy / p.w - crop.xy) / crop.zw;
+		float4 crop = Metadata.Load(int3(2, tile, 0));
+		float2 projected = p.xy / p.w;
+		float2 uv = (projected - crop.xy) / crop.zw;
 		if (any(uv < 0) || any(uv >= 1)) continue;
 		float receiver = info.y <= 2 ? 1.0 - p.z : p.z / p.w;
 		if (receiver < 0 || receiver > 1) continue;
-		float3 dz = float3(row0.z, row1.z, row2.z);
-		if (info.y > 2) dz = (dz - receiver * float3(row0.w, row1.w, row2.w)) / p.w;
-		float biasDepth = max(Bias, 0) * length(dz);
 		bool reversedZ = info.y > 2;
+		float3 gradW = float3(row0.w, row1.w, row2.w);
+		float3 gradU = (float3(row0.x, row1.x, row2.x) - projected.x * gradW) / (p.w * crop.z);
+		float3 gradV = (float3(row0.y, row1.y, row2.y) - projected.y * gradW) / (p.w * crop.w);
+		float3 colZ = float3(row0.z, row1.z, row2.z);
+		float3 gradZ = reversedZ ? (colZ - receiver * gradW) / p.w : -colZ;
+		// The intersection of constant-U and constant-V planes gives the light ray.
+		// Orient it toward nearer depth, including cube faces and perspective lights.
+		float3 ray = cross(gradU, gradV);
+		float3 nearer = reversedZ ? gradZ : -gradZ;
+		float fade = VrmShadowFacing(normal, dot(ray, nearer) < 0 ? -ray : ray);
+		// All splits and faces are from the same light.
+		if (fade <= 0) return 1.0;
+		float4 cell = Metadata.Load(int3(1, tile, 0));
+		float2 slope = 0;
+		if (quality > 1)
+			slope = VrmReceiverSlope(plane, gradU, gradV, gradZ, cell.zw);
+		float biasDepth = max(Bias, 0) * length(gradZ);
 		float lit = VrmFilterShadowTile(Atlas, int2(cell.xy), int2(cell.zw), uv,
-			receiver + (reversedZ ? biasDepth : -biasDepth), reversedZ, usePCF ? (qualityOverride > 0 ? min(qualityOverride, 4) : int(originAndQuality.w)) : 1);
+			receiver + (reversedZ ? biasDepth : -biasDepth), reversedZ, quality, false, true, slope);
 		if (lit < 0) continue;
+		lit = lerp(1.0, lit, fade);
 		if (!cascade) return lit;
 		if (!haveCascade || info.z != groupNear)
 		{
@@ -98,34 +154,50 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, float3 WorldPositi
 	return haveCascade ? lerp(visibility, groupVisibility, groupWeight) : 1;
 }
 
-// MeshShadowCapture only: one dense orthographic reversed-Z map covering the whole texture.
-// The capture clears the matrix to zero when disabled. Its last W is 1 for a valid projection.
-// Keep all arguments explicit: an old scalar Bias could otherwise silently splat into NormalWS.
-float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, float3 WorldPosition, float3 NormalWS,
+// Material Custom node: pass WSToDF(LWCWorldPosition) from Absolute World Position.
+float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, FDFVector3 WorldPosition, float3 NormalWS,
 	float Bias, bool usePCF, int qualityOverride)
 {
+	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
+	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, Metadata.Load(int3(8, 0, 0)).xyz);
+	int quality = usePCF ? (qualityOverride > 0 ? qualityOverride : int(originAndQuality.w)) : 1;
+	return VrmSampleRelativeShadowMap(Atlas, Metadata, DFSubtractDemote(WorldPosition, origin),
+		NormalWS, VrmReceiverPlane(WorldPosition), Bias, quality);
+}
+
+// MeshShadowCapture only: one orthographic reversed-Z map covering the whole texture.
+float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 WorldPosition, float3 NormalWS,
+	float Bias, bool usePCF, int qualityOverride)
+{
+	float3 plane = VrmReceiverPlane(WorldPosition);
 	float3 row0 = Metadata.Load(int3(3, 0, 0)).xyz;
 	float3 row1 = Metadata.Load(int3(4, 0, 0)).xyz;
 	float3 row2 = Metadata.Load(int3(5, 0, 0)).xyz;
-	// Reversed-Z increases toward the projector. Its gradient is -forward / (far - near).
 	float3 dz = float3(row0.z, row1.z, row2.z);
+	float facing = VrmShadowFacing(NormalWS, dz);
 	[branch]
-	if (dot(NormalWS, dz) <= 0.0) return 1.0;
+	if (facing <= 0.0) return 1.0;
 
 	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
-	float3 relative = (WorldPosition - originAndQuality.xyz) - Metadata.Load(int3(8, 0, 0)).xyz;
+	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, Metadata.Load(int3(8, 0, 0)).xyz);
+	float3 relative = DFSubtractDemote(WorldPosition, origin);
 	float4 offset = Metadata.Load(int3(6, 0, 0));
-	float3 p = relative.x * row0 + relative.y * row1 + relative.z * row2 + offset.xyz;
-	float compareDepth = p.z + max(Bias, 0) * length(dz);
-	int quality = usePCF ? (qualityOverride > 0 ? min(qualityOverride, 4) : int(originAndQuality.w)) : 1;
+	float3x3 projection = float3x3(row0, row1, row2);
+	float3 p = mul(relative, projection) + offset.xyz;
+	if (offset.w <= 0 || any(p < 0) || any(p.xy >= 1) || p.z > 1) return 1.0;
 
+	float depthScale = length(dz);
+	float compareDepth = p.z + max(Bias, 0) * depthScale;
+	int quality = usePCF ? (qualityOverride > 0 ? qualityOverride : int(originAndQuality.w)) : 1;
 	uint width, height;
 	Depth.GetDimensions(width, height);
-	float visibility = VrmFilterShadowTile(Depth, int2(0, 0), int2(width, height), saturate(p.xy),
-		compareDepth, true, quality, true);
-	// Mask the result instead of branching on projection kind or coverage.
-	float valid = offset.w * all(p >= 0) * all(p.xy < 1) * (p.z <= 1);
-	return lerp(1.0, visibility, valid);
+	float2 slope = 0;
+	if (quality > 1)
+		slope = VrmReceiverSlope(plane, float3(row0.x, row1.x, row2.x), float3(row0.y, row1.y, row2.y), dz, float2(width, height));
+	float visibility = VrmFilterShadowTile(Depth, int2(0, 0), int2(width, height), p.xy,
+		compareDepth, true, quality, true, true, slope);
+
+	return lerp(1.0, visibility, facing);
 }
 
 // Linear RGB screen-space visibility. Outside the captured viewport is fully lit.

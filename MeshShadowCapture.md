@@ -7,12 +7,12 @@ UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加の�
 1. Blueprint で、描画対象のメッシュの子孫に Vrm Mesh Shadow Capture を配置します。間に Scene Component を複数挟めます。アタッチ階層を上にたどり、最初に見つかった Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh を描画します。対象がなければ深度と投影情報をクリアします。
 2. メッシュの直下にあるコンポーネントの親ソケットに頭ボーンを指定します。投影の位置と向きは Vrm Mesh Shadow Capture 自身で決まり、ローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
 3. Material Slots に前髪の**スロット名**を指定します。空配列はすべてのスロット、存在しない名前だけの配列は描画なしです。前髪と後ろ髪が同じスロットの場合は同時に描画されます。
-4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position の XYZ を WorldPosition に、PixelNormalWS を NormalWS につなぎます。
+4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position の XYZ を WorldPosition に直接つなぎ、PixelNormalWS を NormalWS につなぎます。BiasCm は Scalar で、例では 0.2 cm にします。
 5. Custom ノードの Include File Paths に `/VRM4UShaders/Private/VrmShadowAtlas.ush` を追加し、出力を Float 1 にします。
 6. BeginPlay で顔の Dynamic Material Instance を作り、コンポーネントの Apply To Material に渡します。複数の顔マテリアルにはそれぞれ設定します。RT の参照先を切り替えたときは再設定します。
 
 ```hlsl
-return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, NormalWS, 0.2, true, 2);
+return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0);
 ```
 
 ### 影の取得元に合わせた関数の選択
@@ -23,16 +23,30 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 
 | 通常ライト、VSM、または取得元を切り替える場合 | `VrmSampleShadowMap` |
 | 画面空間の RT_ShadowMask | `VrmSampleShadowMask` |
 
-`VrmSampleMeshShadowMap` は1枚全体を使う平行投影専用です。受け側のピクセルシェーダーで投影行列の3行から投影元の方向を求めます。法線との内積が 0 以下の面は明部（1）を返します。投影元を向いた面では残りの行と原点を合わせて計6か所を読み、深度を比較します。通常ライトのアトラスには使用できません。`VrmSampleShadowMap` は従来どおり両方の投影に対応します。Mesh Shadow 専用関数では第4引数の NormalWS が必須です。古い Bias が法線に暗黙変換されないよう、7引数すべてを指定してください。汎用関数の引数は従来どおりです。フィルタ品質を固定する場合は、上の例のように最後の2引数を定数で指定します。
+Vrm Scene Capture 2D のライト用アトラスでは、同じキャプチャの `RT_ShadowDepth` と `ShadowProjectionData` を受け側の `ShadowDepth` と `ShadowProjectionData` に設定します。Custom ノードの入力名と型は Mesh Shadow と共通です。
+
+```hlsl
+return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0);
+```
+
+`VrmSampleMeshShadowMap` は1枚全体を使う平行投影専用です。背面では投影行列の3行を読んで終了します。正面では投影情報を計6か所読みます。`VrmSampleShadowMap` は通常シャドウと VSM のカスケード、スポットライト、キューブ面に対応します。投影行列から各位置のライト方向を求めます。カメラ方向はカスケードの選択に使います。
+
+### 位置精度と影の輪郭
+
+- 両関数とも引数は7つです。入力ピン名は `WorldPosition` です。UE が生成する高精度側の変数 `LWCWorldPosition` を `WSToDF` に渡します。手前で float3 に変換すると精度が失われます。投影原点の High / Low を引いてから相対座標を float3 にします。
+- 受け面の法線と投影元へ向かう方向のなす角が約75度から90度の間で、影の強さを滑らかに下げます。真横・背面では影が消えます。法線マップを反映するため、影の結果をマテリアルの Normal 入力に戻さないでください。
+- 品質1は1点比較です。Tent PCF の範囲は品質2で 2×2、品質3で 4×4、品質4以上で 6×6 です。中心に近いほど比較結果を強く反映し、タイル外と未割当サンプルは重みから除きます。品質2は従来のバイリニアと同じ重みです。
+- PCF 時は位置の画面微分で求めた受け面の傾きから、各テクセルの中心に合わせて比較深度を補正します。補正量には上限を設け、面を求められないときは BiasCm のみを使います。背面フェードには PixelNormalWS を使います。
+- `RT_ShadowMask` の Captured Atlas チャンネルでは、カメラ相対座標とシーン深度から復元した面の法線を使います。独立したネイティブライトのマスク処理は対象外です。追加の RT は不要で、投影情報は従来の 10×64 RGBA32f です。
 
 結果は明部が 1、影が 0 です。影の強さは `1 - Visibility` に顔側のマスクや強度を掛けて調整します。範囲外と無効な投影は明部になります。
 
 | 引数 | 内容 |
 | --- | --- |
 | ShadowDepth, ShadowProjectionData | 同じコンポーネントの深度と投影情報の2枚 |
-| WorldPosition | 絶対ワールド座標 |
-| NormalWS | 影を受ける面のワールド空間の法線（PixelNormalWS）。Mesh Shadow 専用関数のみ |
-| Bias | 深度比較のバイアス。単位は cm。例では 0.2 |
+| WorldPosition | Absolute World Position の XYZ を直接接続。コード内では `WSToDF(LWCWorldPosition)` を使用 |
+| NormalWS | 影を受ける面のワールド空間の法線（PixelNormalWS）。両関数とも必須 |
+| BiasCm | 深度比較のバイアス。単位は cm。例では 0.2 |
 | usePCF | true でフィルタ有効、false で1点比較 |
 | qualityOverride | 0 で出力側の品質を使用。1 は1点、2～4 はフィルタ範囲を拡大 |
 
@@ -41,8 +55,6 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WorldPosition, 
 ```hlsl
 return VrmSampleShadowMask(ShadowMask, ViewportUV);
 ```
-
-旧関数名 `VrmSampleShadowAtlas` を使った外部の Custom ノードは、取得元に合わせて `VrmSampleShadowMap` または `VrmSampleMeshShadowMap` に置き換えてください。
 
 ## 影を描くマテリアル
 
@@ -73,6 +85,8 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 - `Source/VRM4URender/Private/VrmMeshShadowCaptureTest.cpp` と `VrmShadowAtlasTest.cpp` が自動テストです。
 
 ### 参照した UE 5.8 ソース
+
+LWC と法線入力については `Engine/Shaders/Private/WorldSpaceMath.ush`、`DoubleFloat.ush`、`DoubleFloatOperations.ush` と、`Engine/Source/Runtime/Engine/Private/Materials/MaterialExpressionsToMIR.cpp`、`MaterialIRToHLSLTranslator.cpp`、`HLSLMaterialTranslator.cpp`、`Engine/Source/Runtime/Engine/Public/Materials/MaterialExpressionWorldPosition.h` を確認しました。スポットライトのテストでは `Engine/Source/Runtime/Engine/Private/SpotLight.cpp` と `Engine/Source/Runtime/Engine/Classes/GameFramework/Actor.h` を確認しました。
 
 以下は `Engine/Source/Runtime/` からの相対パスです。
 
