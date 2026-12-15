@@ -5,6 +5,7 @@
 #include "VrmPoseableMeshComponent.h"
 #include "AssetCompilingManager.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -107,12 +108,32 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	}
 	B->bCaptureEveryFrame = false;
 	auto* OriginalParent = B->GetAttachParent();
-	TestTrue(TEXT("Attach to a non-mesh"), B->AttachToComponent(A, FAttachmentTransformRules::KeepRelativeTransform));
+	const int32 DirectCoverage = Coverage(B);
+	TestTrue(TEXT("Nest poseable under skeletal mesh"), OriginalParent->AttachToComponent(A->GetAttachParent(), FAttachmentTransformRules::KeepWorldTransform));
+	auto* Pivot = NewObject<USceneComponent>(B->GetOwner());
+	Pivot->SetupAttachment(OriginalParent);
+	Pivot->RegisterComponent();
+	auto* Offset = NewObject<USceneComponent>(B->GetOwner());
+	Offset->SetupAttachment(Pivot);
+	Offset->RegisterComponent();
+	TestTrue(TEXT("Attach through two scene components"), B->AttachToComponent(Offset, FAttachmentTransformRules::KeepRelativeTransform));
 	Capture();
-	TestEqual(TEXT("Only the immediate parent can cast"), Coverage(B), 0);
-	TestTrue(TEXT("Reattach to poseable"), B->AttachToComponent(OriginalParent, FAttachmentTransformRules::KeepRelativeTransform));
+	TestEqual(TEXT("Nearest mesh retains direct coverage"), Coverage(B), DirectCoverage);
+
+	// Move only the ancestor, without explicitly requesting a new single-shot capture.
+	TestTrue(TEXT("Move pivot to skeletal mesh"), Pivot->AttachToComponent(A->GetAttachParent(), FAttachmentTransformRules::KeepRelativeTransform));
 	Capture();
-	TestTrue(TEXT("Reattachment refreshes a single-shot output"), Coverage(B) > 0);
+	const auto MovedRows = Read(B->ShadowProjectionData);
+	TestTrue(TEXT("Projector follows the moved pivot"), FMath::IsNearlyEqual(double(MovedRows[7].G + MovedRows[8].G), A->GetComponentLocation().Y, 0.001));
+	TestTrue(TEXT("New mesh casts through pivot"), Coverage(B) > 0);
+	Pivot->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+	Capture();
+	TestEqual(TEXT("Missing mesh ancestor clears depth"), Coverage(B), 0);
+	TestEqual(TEXT("Missing mesh ancestor clears projection"), Read(B->ShadowProjectionData)[0].R, 0.f);
+	TestTrue(TEXT("Reattach pivot to poseable"), Pivot->AttachToComponent(OriginalParent, FAttachmentTransformRules::KeepRelativeTransform));
+	Capture();
+	TestEqual(TEXT("Restored mesh refreshes single-shot capture"), Coverage(B), DirectCoverage);
+	OriginalParent->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
 	const int32 FullCoverage = Coverage(A);
 	A->MaterialSlots = {FName(TEXT("MissingSlot"))};
 	A->CaptureShadow();

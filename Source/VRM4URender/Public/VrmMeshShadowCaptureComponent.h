@@ -18,8 +18,8 @@ enum class EVrmMeshShadowCaptureMaterialMode : uint8
 	Dedicated UMETA(DisplayName = "Use Shadow Material")
 };
 
-/** Orthographic shadow of selected material slots on the directly attached skinned mesh (UE 5.8+).
- *  The component looks along local +X. Attach to a socket to follow a bone. */
+/** Orthographic shadow of selected material slots on the nearest skinned mesh ancestor (UE 5.8+).
+ *  The capture projects along its own local +X. Intermediate scene components are supported. */
 UCLASS(BlueprintType, ClassGroup=VRM4U, meta=(BlueprintSpawnableComponent))
 class VRM4URENDER_API UVrmMeshShadowCaptureComponent : public USceneComponent
 {
@@ -39,7 +39,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mesh Shadow Capture", meta=(Units="cm"))
 	float FarPlane = 60.f;
 
-	/** Names of slots on the parent. An empty list includes all slots. */
+	/** Names of slots on the nearest skinned mesh ancestor. An empty list includes all slots. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shadow Caster")
 	TArray<FName> MaterialSlots;
 

@@ -24,6 +24,7 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 	struct FEntry
 	{
 		TWeakObjectPtr<UVrmMeshShadowCaptureComponent> Component;
+		TWeakObjectPtr<USkinnedMeshComponent> LastMesh;
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Retry = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
 	};
 	TArray<FEntry> Entries;
@@ -34,6 +35,16 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 	{
 		static TMap<TWeakObjectPtr<UWorld>, TWeakPtr<FVrmMeshShadowCaptureExtension, ESPMode::ThreadSafe>> Extensions;
 		return Extensions;
+	}
+
+	static USkinnedMeshComponent* FindMeshAncestor(const USceneComponent& Component)
+	{
+		for (auto* Parent = Component.GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
+		{
+			if (auto* Mesh = Cast<USkinnedMeshComponent>(Parent))
+				return Mesh;
+		}
+		return nullptr;
 	}
 
 	static void GatherSlots(USkinnedMeshComponent* Parent, const UVrmMeshShadowCaptureComponent& Component, VrmMeshShadowCapture::FRequest& Request)
@@ -115,11 +126,12 @@ public:
 		{
 			auto* C = Entry.Component.Get();
 			if (!C || !C->IsRegistered() || !C->EnsureTargets()) continue;
-			auto* Parent = Cast<USkinnedMeshComponent>(C->GetAttachParent());
+			auto* Parent = FindMeshAncestor(*C);
 			const bool bValid = C->bEnabled && C->IsVisible() && IsValid(Parent) && Parent->IsRegistered() &&
 				Parent->IsVisible() && C->FarPlane > C->NearPlane && C->OrthoWidth > 0;
 			const bool bRetry = Entry.Retry->Exchange(false);
-			const bool bForce = C->bRequested || (bRetry && !C->bCaptureEveryFrame);
+			// Reparenting an intermediate component does not notify the capture itself.
+			const bool bForce = C->bRequested || Entry.LastMesh.Get() != Parent || (bRetry && !C->bCaptureEveryFrame);
 			if (!bForce)
 			{
 				if (!bValid && !C->bHasCapture) continue;
@@ -143,6 +155,7 @@ public:
 			auto* Depth = C->ShadowDepth->GameThread_GetRenderTargetResource();
 			auto* Meta = C->ShadowProjectionData->GameThread_GetRenderTargetResource();
 			if (!Depth || !Meta) continue;
+			Entry.LastMesh = Parent;
 			C->bHasCapture = bValid;
 			C->bRequested = false;
 			C->LastFrame = GFrameCounter;

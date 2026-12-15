@@ -4,8 +4,8 @@ UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加の�
 
 ## 前髪から顔に影を落とす
 
-1. Blueprint で、描画対象の Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh の**直下**に Vrm Mesh Shadow Capture を追加します。中間に Scene Component を挟むと描画が止まります。
-2. 親ソケットに頭ボーンを指定します。コンポーネントのローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
+1. Blueprint で、描画対象のメッシュの子孫に Vrm Mesh Shadow Capture を配置します。間に Scene Component を複数挟めます。アタッチ階層を上にたどり、最初に見つかった Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh を描画します。対象がなければ深度と投影情報をクリアします。
+2. メッシュの直下にあるコンポーネントの親ソケットに頭ボーンを指定します。投影の位置と向きは Vrm Mesh Shadow Capture 自身で決まり、ローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
 3. Material Slots に前髪の**スロット名**を指定します。空配列はすべてのスロット、存在しない名前だけの配列は描画なしです。前髪と後ろ髪が同じスロットの場合は同時に描画されます。
 4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position を WorldPosition につなぎます。
 5. Custom ノードの Include File Paths に `/VRM4UShaders/Private/VrmShadowAtlas.ush` を追加し、出力を Float 1 にします。
@@ -56,7 +56,7 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 ## 出力と更新
 
 - 1コンポーネントにつき ShadowDepth（既定 1024×1024、R32f、手前ほど大きい正規化深度）と ShadowProjectionData（10×64、RGBA32f）を自動生成します。手動で RT を指定すると指定サイズ・形式に初期化します。別の出力や別キャラと同じ RT を共有しないでください。
-- Capture Every Frame を無効にすると初回と Capture Shadow 呼び出し時に更新します。実際の描画は次の対応ビューの BasePass 前です。Update When Not Rendered は親の可視履歴による更新抑制を解除します。親自身のスキニング更新は強制しません。
+- Capture Every Frame を無効にすると、初回と Capture Shadow 呼び出し時に更新します。中間のコンポーネントを付け替えて対象メッシュが変わったときも自動更新します。実際の描画は次の対応ビューの BasePass 前です。Update When Not Rendered は親の可視履歴による更新抑制を解除します。親自身のスキニング更新は強制しません。
 - Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。
 - GPU Skin Cache または Mesh Deformer の位置バッファが必要です。インラインスキニング、CPU スキニング、Nanite メッシュは対象外です。キャッシュが使えない場合、影を消して次の取得機会を待ちます。
 - 検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.` を実行します。
