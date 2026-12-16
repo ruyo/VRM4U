@@ -19,12 +19,124 @@
 #include "Engine/SkeletalMesh.h"
 #include "RHITextureReference.h"
 
+namespace VrmMeshShadowCapture
+{
+#if WITH_DEV_AUTOMATION_TESTS
+static int32 LayoutBuildCount = 0;
+int32 GetLayoutBuildCount() { return LayoutBuildCount; }
+#endif
+
+// Keep only structural data between frames. Slot names and remaps can change
+// in-place on reimport, even when the asset and the counts stay the same.
+struct FSlotCache
+{
+	TWeakObjectPtr<USkinnedAsset> Asset;
+	TArray<FName> Filter;
+	TArray<FName> Names;
+	TSharedPtr<const FSlotLayout, ESPMode::ThreadSafe> Layout;
+
+	bool Matches(const USkinnedAsset& Mesh, const TArray<FName>& Slots) const
+	{
+		if (!Layout || Asset.Get() != &Mesh || Filter != Slots ||
+			Layout->Remap.Num() != Mesh.GetLODNum()) return false;
+		const auto& Materials = Mesh.GetMaterials();
+		if (Layout->BindingBySlot.Num() != Materials.Num()) return false;
+		if (!Filter.IsEmpty())
+		{
+			for (int32 Index = 0; Index < Materials.Num(); ++Index)
+				if (Names[Index] != Materials[Index].MaterialSlotName) return false;
+		}
+		for (int32 LOD = 0; LOD < Layout->Remap.Num(); ++LOD)
+		{
+			const auto* Info = Mesh.GetLODInfo(LOD);
+			if (Info ? Layout->Remap[LOD] != Info->LODMaterialMap : !Layout->Remap[LOD].IsEmpty())
+				return false;
+		}
+		return true;
+	}
+
+	void Refresh(USkinnedAsset& Mesh, const TArray<FName>& Slots)
+	{
+		if (Matches(Mesh, Slots)) return;
+#if WITH_DEV_AUTOMATION_TESTS
+		++LayoutBuildCount;
+#endif
+		Asset = &Mesh;
+		Filter = Slots;
+		Names.Reset();
+		auto NewLayout = MakeShared<FSlotLayout, ESPMode::ThreadSafe>();
+		const auto& Materials = Mesh.GetMaterials();
+		NewLayout->BindingBySlot.Init(INDEX_NONE, Materials.Num());
+		for (int32 Slot = 0; Slot < Materials.Num(); ++Slot)
+		{
+			if (!Filter.IsEmpty())
+			{
+				const FName Name = Materials[Slot].MaterialSlotName;
+				Names.Add(Name);
+				if (!Filter.Contains(Name)) continue;
+			}
+			NewLayout->BindingBySlot[Slot] = NewLayout->SelectedSlots.Add(Slot);
+		}
+		NewLayout->Remap.SetNum(Mesh.GetLODNum());
+		for (int32 LOD = 0; LOD < NewLayout->Remap.Num(); ++LOD)
+			if (const auto* Info = Mesh.GetLODInfo(LOD))
+				NewLayout->Remap[LOD] = Info->LODMaterialMap;
+		Layout = MoveTemp(NewLayout);
+	}
+};
+
+static void BuildRequest(USkinnedMeshComponent& Parent, const UVrmMeshShadowCaptureComponent& Component,
+	FSlotCache& Cache, FRequest& Request)
+{
+	USkinnedAsset* Asset = Parent.GetSkinnedAsset();
+	if (!Asset) return;
+	if (Asset->IsCompiling())
+	{
+		Request.Retry->Store(true);
+		return;
+	}
+	Cache.Refresh(*Asset, Component.MaterialSlots);
+	Request.Layout = Cache.Layout;
+	Request.Parent = Parent.GetPrimitiveSceneId();
+	Request.Projector = Component.GetComponentTransform();
+	Request.Width = Component.OrthoWidth;
+	Request.Near = Component.NearPlane;
+	Request.Far = Component.FarPlane;
+	Request.Threshold = FMath::Clamp(Component.MaskThreshold, 0.f, 1.f);
+	Request.Quality = FMath::Clamp(Component.PCFQuality, 1, 4);
+	const bool bParentMaterials = Component.MaterialMode == EVrmMeshShadowCaptureMaterialMode::ParentMaterials;
+	Request.bMaterialPass = bParentMaterials || Component.ShadowMaterial != nullptr;
+	const bool bReadMask = !Request.bMaterialPass && Component.bUseOpacityMask && !Component.MaskTextureParameter.IsNone();
+	Request.Bindings.Reserve(Cache.Layout->SelectedSlots.Num());
+	for (int32 Slot : Cache.Layout->SelectedSlots)
+	{
+		auto& Binding = Request.Bindings.AddDefaulted_GetRef();
+		if (Request.bMaterialPass)
+		{
+			auto* Material = bParentMaterials ? Parent.GetMaterial(Slot) : Component.ShadowMaterial.Get();
+			if (Material) Binding.Material = Material->GetRenderProxy();
+		}
+		else if (bReadMask)
+		{
+			if (auto* Material = Parent.GetMaterial(Slot))
+			{
+				UTexture* Texture = nullptr;
+				Material->GetTextureParameterValue(Component.MaskTextureParameter, Texture);
+				if (auto* Image = Cast<UTexture2D>(Texture))
+					Binding.Mask = Image->TextureReference.TextureReferenceRHI;
+			}
+		}
+	}
+}
+}
+
 class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 {
 	struct FEntry
 	{
 		TWeakObjectPtr<UVrmMeshShadowCaptureComponent> Component;
 		TWeakObjectPtr<USkinnedMeshComponent> LastMesh;
+		VrmMeshShadowCapture::FSlotCache Slots;
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Retry = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
 	};
 	TArray<FEntry> Entries;
@@ -45,52 +157,6 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 				return Mesh;
 		}
 		return nullptr;
-	}
-
-	static void GatherSlots(USkinnedMeshComponent* Parent, const UVrmMeshShadowCaptureComponent& Component, VrmMeshShadowCapture::FRequest& Request)
-	{
-		USkinnedAsset* Asset = Parent->GetSkinnedAsset();
-		if (!Asset) return;
-		if (Asset->IsCompiling())
-		{
-			Request.Retry->Store(true);
-			return;
-		}
-		Request.bMaterialPass = Component.MaterialMode == EVrmMeshShadowCaptureMaterialMode::ParentMaterials || Component.ShadowMaterial != nullptr;
-		const int32 Count = Parent->GetNumMaterials();
-		const TArray<FName> Names = Parent->GetMaterialSlotNames();
-		for (int32 Slot = 0; Slot < Count; ++Slot)
-		{
-			if (!Component.MaterialSlots.IsEmpty() && (!Names.IsValidIndex(Slot) || !Component.MaterialSlots.Contains(Names[Slot])))
-				continue;
-
-			auto& Mask = Request.Slots.Add(Slot);
-			UMaterialInterface* Material = Parent->GetMaterial(Slot);
-			if (Request.bMaterialPass)
-			{
-				if (Component.MaterialMode == EVrmMeshShadowCaptureMaterialMode::Dedicated)
-					Material = Component.ShadowMaterial;
-				if (Material)
-					Request.Materials.Add(Slot, Material->GetRenderProxy());
-				continue;
-			}
-			if (Component.bUseOpacityMask && Material && !Component.MaskTextureParameter.IsNone())
-			{
-				UTexture* Texture = nullptr;
-				Material->GetTextureParameterValue(Component.MaskTextureParameter, Texture);
-				if (UTexture2D* Image = Cast<UTexture2D>(Texture))
-					Mask = Image->TextureReference.TextureReferenceRHI;
-			}
-		}
-		Request.Remap.SetNum(Asset->GetLODNum());
-		for (int32 LOD = 0; LOD < Request.Remap.Num(); ++LOD)
-		{
-			if (const FSkeletalMeshLODInfo* Info = Asset->GetLODInfo(LOD))
-			{
-				for (int32 Slot : Info->LODMaterialMap)
-					Request.Remap[LOD].Add(Asset->IsValidMaterialIndex(Slot) ? Slot : INDEX_NONE);
-			}
-		}
 	}
 
 public:
@@ -126,6 +192,10 @@ public:
 		{
 			auto* C = Entry.Component.Get();
 			if (!C || !C->IsRegistered() || !C->EnsureTargets()) continue;
+#if ENABLE_DRAW_DEBUG
+			const bool bNeedsTick = C->bEnabled && C->bDrawFrustum;
+			if (C->IsComponentTickEnabled() != bNeedsTick) C->SetComponentTickEnabled(bNeedsTick);
+#endif
 			auto* Parent = FindMeshAncestor(*C);
 			const bool bValid = C->bEnabled && C->IsVisible() && IsValid(Parent) && Parent->IsRegistered() &&
 				Parent->IsVisible() && C->FarPlane > C->NearPlane && C->OrthoWidth > 0;
@@ -140,18 +210,10 @@ public:
 			}
 
 			VrmMeshShadowCapture::FRequest Request;
+			// A clear request also needs a retry if this family skips its base pass.
+			Request.Retry = Entry.Retry;
 			if (bValid)
-			{
-				Request.Parent = Parent->GetPrimitiveSceneId();
-				Request.Projector = C->GetComponentTransform();
-				Request.Width = C->OrthoWidth;
-				Request.Near = C->NearPlane;
-				Request.Far = C->FarPlane;
-				Request.Threshold = FMath::Clamp(C->MaskThreshold, 0.f, 1.f);
-				Request.Quality = FMath::Clamp(C->PCFQuality, 1, 4);
-				Request.Retry = Entry.Retry;
-				GatherSlots(Parent, *C, Request);
-			}
+				VrmMeshShadowCapture::BuildRequest(*Parent, *C, Entry.Slots, Request);
 			auto* Depth = C->ShadowDepth->GameThread_GetRenderTargetResource();
 			auto* Meta = C->ShadowProjectionData->GameThread_GetRenderTargetResource();
 			if (!Depth || !Meta) continue;
@@ -175,9 +237,8 @@ public:
 
 	virtual void PreRenderBasePass_RenderThread(FRDGBuilder& Graph, bool) override
 	{
-		if (!View) return;
-		for (const auto& Pair : Pending)
-			VrmMeshShadowCapture::Render(Graph, *View, Pair.Value);
+		if (!View || Pending.IsEmpty()) return;
+		VrmMeshShadowCapture::Render(Graph, *View, Pending);
 		Pending.Reset();
 	}
 
@@ -197,7 +258,8 @@ private:
 
 UVrmMeshShadowCaptureComponent::UVrmMeshShadowCaptureComponent()
 {
-	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bCanEverTick = ENABLE_DRAW_DEBUG;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
 	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
 	bTickInEditor = true;
 }

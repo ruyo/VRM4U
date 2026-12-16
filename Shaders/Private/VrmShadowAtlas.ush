@@ -165,6 +165,34 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, FDFVector3 WorldPo
 		NormalWS, VrmReceiverPlane(WorldPosition), Bias, quality);
 }
 
+// Orthogonal projection axes with equal U and V scale let us solve the plane
+// directly in shadow space. Keep the same grazing guard and cap as the atlas.
+float2 VrmMeshReceiverSlope(float3 plane, float3 gradU, float3 gradV, float3 gradZ, float2 size)
+{
+	float nz = dot(plane, gradZ);
+	float z2 = dot(gradZ, gradZ);
+	if (nz * nz <= 1.e-10 * z2 * dot(plane, plane)) return 0;
+	float ratio = z2 / dot(gradU, gradU);
+	float2 slope = float2(dot(plane, gradU), dot(plane, gradV)) * (-ratio / nz);
+	float limit = 4.0 * sqrt(ratio);
+	return clamp(slope, -limit, limit) / size;
+}
+
+// Quality 2 is one 2x2 gather on a fully populated texture. At the border
+// discard outside taps by clamping the interpolation weights only.
+float VrmMeshPCF2(Texture2D Depth, float2 size, float2 uv, float compareDepth, float2 slope)
+{
+	float2 texel = uv * size - 0.5;
+	float2 base = floor(texel);
+	float4 depths = Depth.GatherRed(GlobalPointClampedSampler, (base + 1) / size).wzxy;
+	float2 dx = base.x + float2(0, 1) - texel.x;
+	float2 dy = base.y + float2(0, 1) - texel.y;
+	float4 lit = saturate(compareDepth + dx.xyxy * slope.x + dy.xxyy * slope.y) >= depths;
+	float2 weight = clamp(texel, 0.0, size - 1.0) - base;
+	float2 rows = lerp(lit.xz, lit.yw, weight.x);
+	return lerp(rows.x, rows.y, weight.y);
+}
+
 // MeshShadowCapture only: one orthographic reversed-Z map covering the whole texture.
 float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 WorldPosition, float3 NormalWS,
 	float Bias, bool usePCF, int qualityOverride)
@@ -191,12 +219,23 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 	int quality = usePCF ? (qualityOverride > 0 ? qualityOverride : int(originAndQuality.w)) : 1;
 	uint width, height;
 	Depth.GetDimensions(width, height);
-	float2 slope = 0;
-	if (quality > 1)
-		slope = VrmReceiverSlope(plane, float3(row0.x, row1.x, row2.x), float3(row0.y, row1.y, row2.y), dz, float2(width, height));
-	float visibility = VrmFilterShadowTile(Depth, int2(0, 0), int2(width, height), p.xy,
-		compareDepth, true, quality, true, true, slope);
-
+	int2 size = int2(width, height);
+	float visibility;
+	if (quality <= 1)
+	{
+		int2 center = min(int2(p.xy * size), size - 1);
+		visibility = compareDepth >= Depth.Load(int3(center, 0)).r;
+	}
+	else
+	{
+		float2 slope = VrmMeshReceiverSlope(plane, float3(row0.x, row1.x, row2.x),
+			float3(row0.y, row1.y, row2.y), dz, size);
+		[branch]
+		if (quality == 2)
+			visibility = VrmMeshPCF2(Depth, size, p.xy, compareDepth, slope);
+		else
+			visibility = VrmFilterShadowTile(Depth, 0, size, p.xy, compareDepth, true, quality, true, true, slope);
+	}
 	return lerp(1.0, visibility, facing);
 }
 

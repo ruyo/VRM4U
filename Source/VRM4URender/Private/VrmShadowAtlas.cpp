@@ -366,15 +366,15 @@ static void DrawAtlas(FPostOpaqueRenderParameters& Parameters, const FRequest* R
 		Row[8] = FVector4f(Low, 0);
 		Row[9] = FVector4f(FVector3f(View.GetViewDirection()), T.FadeStart);
 	}
-	WriteMetadata(Graph, Meta, Rows);
+	WriteMetadata(Graph, Meta, Rows, ERenderTargetLoadAction::ELoad);
 }
 
-void WriteMetadata(FRDGBuilder& Graph, FRDGTextureRef Meta, TConstArrayView<FVector4f> Rows)
+void WriteMetadata(FRDGBuilder& Graph, FRDGTextureRef Meta, TConstArrayView<FVector4f> Rows, ERenderTargetLoadAction LoadAction)
 {
 	check(Rows.Num() > 0 && Rows.Num() % Columns == 0 && Rows.Num() <= Columns * MaxTiles);
 	auto* P = Graph.AllocParameters<FMetadataPS::FParameters>();
 	P->Rows = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("VRM.ShadowRows"), sizeof(FVector4f), Rows.Num(), Rows.GetData(), Rows.Num() * sizeof(FVector4f)));
-	P->RenderTargets[0] = FRenderTargetBinding(Meta, ERenderTargetLoadAction::ELoad);
+	P->RenderTargets[0] = FRenderTargetBinding(Meta, LoadAction);
 	auto* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
 	TShaderMapRef<FMetadataPS> Shader(ShaderMap);
 	FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("VRM.ShadowProjectionData"), Shader, P,

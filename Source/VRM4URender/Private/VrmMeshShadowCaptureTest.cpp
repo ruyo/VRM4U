@@ -2,6 +2,7 @@
 #include "Misc/EngineVersionComparison.h"
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 8, 0)
 #include "VrmMeshShadowCaptureComponent.h"
+#include "VrmMeshShadowCaptureRenderer.h"
 #include "VrmPoseableMeshComponent.h"
 #include "AssetCompilingManager.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -128,6 +129,50 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	const auto MovedRows = Read(B->ShadowProjectionData);
 	TestTrue(TEXT("Projector follows the moved pivot"), FMath::IsNearlyEqual(double(MovedRows[7].G + MovedRows[8].G), A->GetComponentLocation().Y, 0.001));
 	TestTrue(TEXT("New mesh casts through pivot"), Coverage(B) > 0);
+	// Both projectors now share the same mesh. Keep their outputs and settings independent.
+#if ENABLE_DRAW_DEBUG
+	TestFalse(TEXT("Capture has no idle debug tick"), B->IsComponentTickEnabled());
+	B->bDrawFrustum = true;
+#endif
+	const int32 Fetches = VrmMeshShadowCapture::GetGeometryFetchCount();
+	const int32 Layouts = VrmMeshShadowCapture::GetLayoutBuildCount();
+	B->PCFQuality = 4;
+	A->CaptureShadow();
+	B->CaptureShadow();
+	Capture();
+	TestEqual(TEXT("Two projectors fetch one parent geometry"), VrmMeshShadowCapture::GetGeometryFetchCount() - Fetches, 1);
+	TestEqual(TEXT("Unchanged slot layouts reused"), VrmMeshShadowCapture::GetLayoutBuildCount(), Layouts);
+	TestEqual(TEXT("First projector keeps its quality"), Read(A->ShadowProjectionData)[7].A, 2.f);
+	TestEqual(TEXT("Second projector keeps its quality"), Read(B->ShadowProjectionData)[7].A, 4.f);
+	TestTrue(TEXT("Shared geometry renders to both targets"), Coverage(A) > 0 && Coverage(B) > 0);
+
+#if ENABLE_DRAW_DEBUG
+	TestTrue(TEXT("Frustum preview enables tick"), B->IsComponentTickEnabled());
+	B->bDrawFrustum = false;
+#endif
+	Capture();
+	TestEqual(TEXT("A second view of this frame reuses both captures"), VrmMeshShadowCapture::GetGeometryFetchCount() - Fetches, 1);
+#if ENABLE_DRAW_DEBUG
+	TestFalse(TEXT("Disabling preview releases tick"), B->IsComponentTickEnabled());
+#endif
+
+	// Already compatible user targets must be cleared to black even if their fast clear value is white.
+	auto MakeWhiteTarget = [&](int32 X, int32 Y, EPixelFormat Format)
+	{
+		auto* RT = NewObject<UTextureRenderTarget2D>(B);
+		RT->ClearColor = FLinearColor::White;
+		RT->InitCustomFormat(X, Y, Format, true);
+		RT->UpdateResourceImmediate(true);
+		return RT;
+	};
+	B->RT_ShadowDepth = MakeWhiteTarget(256, 256, PF_R32_FLOAT);
+	B->RT_ShadowProjectionData = MakeWhiteTarget(10, 64, PF_A32B32G32R32F);
+	Capture();
+	TestTrue(TEXT("Non-black assigned target receives depth"), Coverage(B) > 0);
+	TestEqual(TEXT("Assigned depth background is black"), Read(B->ShadowDepth)[0].R, 0.f);
+	TestEqual(TEXT("Unused projection rows cleared"), Read(B->ShadowProjectionData)[10].R, 0.f);
+	B->RT_ShadowDepth = nullptr;
+	B->RT_ShadowProjectionData = nullptr;
 	Pivot->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
 	Capture();
 	TestEqual(TEXT("Missing mesh ancestor clears depth"), Coverage(B), 0);
@@ -198,6 +243,24 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Capture();
 	TestEqual(TEXT("Translucent override below cutoff"), Coverage(A), 0);
 
+	// Switch a live material override while keeping the same slot layout.
+	A->MaterialMode = EVrmMeshShadowCaptureMaterialMode::ParentMaterials;
+	A->MaterialSlots = {*Hair};
+	const int32 HairSlot = int32(Hair - Names.GetData());
+	Parent->SetMaterial(HairSlot, UMaterial::GetDefaultMaterial(MD_Surface));
+	A->CaptureShadow();
+	Capture();
+	TestTrue(TEXT("Opaque override casts on selected slot"), Coverage(A) > 0);
+	const int32 OverrideLayouts = VrmMeshShadowCapture::GetLayoutBuildCount();
+	Parent->SetMaterial(HairSlot, UMaterialInstanceDynamic::Create(Glass, Parent));
+	A->CaptureShadow();
+	Capture();
+	TestEqual(TEXT("MID override updates without rebuilding the layout"), VrmMeshShadowCapture::GetLayoutBuildCount(), OverrideLayouts);
+	TestEqual(TEXT("Replacement MID respects cutoff"), Coverage(A), 0);
+	Parent->SetMaterial(HairSlot, nullptr);
+	A->MaterialSlots.Reset();
+	A->MaterialMode = EVrmMeshShadowCaptureMaterialMode::Dedicated;
+
 	// Probe both sides of one actual caster pixel in the same view that regenerates the shadow.
 	A->ShadowMaterial = nullptr;
 	A->CaptureShadow();
@@ -229,6 +292,13 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,0), ")
 		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,float2(-0.2,0)), ")
 		TEXT("VrmFilterShadowTile(ShadowProjectionData,0,int2(2,1),0.5,0.95,true,2,true,true,float2(0.2,0))); ")
+		// The metadata texture starts with red [1,0]. Exercise the single gather at the top edge.
+		TEXT("if (all(xy == int2(133,128))) { float2 size = float2(10,64); float2 uv = float2(1,0.5)/size; ")
+		TEXT("return float3(VrmMeshPCF2(ShadowProjectionData,size,uv,0.95,float2(-0.2,0)), ")
+		TEXT("VrmMeshPCF2(ShadowProjectionData,size,uv,0.95,float2(0.2,0)), ")
+		TEXT("VrmMeshPCF2(ShadowProjectionData,size,0,0.95,float2(-0.2,0))); } ")
+		TEXT("if (all(xy == int2(134,128))) { float3 u=float3(0,2,0), v=float3(0,0,-2), z=float3(-0.5,0,0); ")
+		TEXT("return float3(VrmMeshReceiverSlope(float3(-1,-1,2),u,v,z,float2(4,4)), VrmMeshReceiverSlope(0,u,v,z,1).x); } ")
 		TEXT("if (all(xy == int2(129,128))) return float3(")
 		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, -NormalWS, 0.1, false, 0), ")
 		TEXT("VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, behind, float3(0,1,0), 0.1, true, 1), ")
@@ -304,6 +374,12 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 			FMath::IsNearlyEqual(Slope.R, 0.25f, 0.001f) && FMath::IsNearlyEqual(Slope.G, 0.5f, 0.001f) && Slope.B < 0.001f);
 		if (bEnabled)
 		{
+			const auto& Edge = Colors[128*256+133];
+			TestTrue(TEXT("Single gather corrects individual taps and renormalizes at the border"),
+				Edge.R > 0.99f && FMath::IsNearlyEqual(Edge.G, 0.5f, 0.002f) && Edge.B < 0.001f);
+			const auto& MeshSlope = Colors[128*256+134];
+			TestTrue(TEXT("Orthographic slope accounts for axis rotation and different depth scale"),
+				FMath::IsNearlyEqual(MeshSlope.R, 0.0625f, 0.001f) && FMath::IsNearlyEqual(MeshSlope.G, 0.125f, 0.001f) && MeshSlope.B < 0.001f);
 			const auto& Corrected = Colors[128*256+132];
 			TestTrue(TEXT("Signed receiver correction is applied per PCF tap"),
 				FMath::IsNearlyEqual(Corrected.R, 0.5f, 0.002f) && Corrected.G > 0.99f && FMath::IsNearlyEqual(Corrected.B, 0.5f, 0.002f));
@@ -312,7 +388,7 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		int32 Partial[5] = {};
 		for (int32 I = 0; I < Colors.Num(); ++I)
 		{
-			if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 132) continue;
+			if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 134) continue;
 			const auto& Pixel = Colors[I];
 			const int32 Quality = (I % 256) % 5;
 			if (!FMath::IsNearlyEqual(Pixel.R, Pixel.G, 0.001f) ||
@@ -346,7 +422,7 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		for (int32 X = 16; X < 240; ++X)
 		{
 			const int32 Radius = X % 5 - 1;
-			if (Radius < 2 || (Y == 128 && X >= 128 && X <= 132)) continue;
+			if (Radius < 2 || (Y == 128 && X >= 128 && X <= 134)) continue;
 			const float UTexel = (X + 0.25f - 16) * (256.f / 224.f) - 0.5f;
 			const float VTexel = (Y + 0.75f - 16) * (256.f / 224.f) - 0.5f;
 			float Lit = 0, Total = 0;
@@ -379,7 +455,7 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	int32 Drift = 0;
 	for (int32 I = 0; I < FarPixels.Num(); ++I)
 	{
-		if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 132) continue;
+		if (I / 256 == 128 && I % 256 >= 128 && I % 256 <= 134) continue;
 		if (!FMath::IsNearlyEqual(NearPixels[I].R, FarPixels[I].R, 0.002f) ||
 			!FMath::IsNearlyEqual(NearPixels[I].G, FarPixels[I].G, 0.002f)) ++Drift;
 	}

@@ -7,12 +7,25 @@
 #include "RenderGraphFwd.h"
 #include "RHIResources.h"
 
-class FSceneInterface;
 class FSceneView;
 class FMaterialRenderProxy;
 
 namespace VrmMeshShadowCapture
 {
+	// Immutable while referenced by a queued request. Only bindings change per capture.
+	struct FSlotLayout
+	{
+		TArray<int32> SelectedSlots;
+		TArray<int32> BindingBySlot;
+		TArray<TArray<int32>> Remap;
+	};
+
+	struct FSlotBinding
+	{
+		FTextureReferenceRHIRef Mask;
+		const FMaterialRenderProxy* Material = nullptr;
+	};
+
 	struct FRequest
 	{
 		FPrimitiveComponentId Parent;
@@ -22,15 +35,19 @@ namespace VrmMeshShadowCapture
 		float Far = 60;
 		float Threshold = 0.5f;
 		int32 Quality = 2;
-		TArray<TArray<int32>> Remap;
-		TMap<int32, FTextureReferenceRHIRef> Slots;
-		TMap<int32, const FMaterialRenderProxy*> Materials;
+		TSharedPtr<const FSlotLayout, ESPMode::ThreadSafe> Layout;
+		TArray<FSlotBinding, TInlineAllocator<2>> Bindings;
 		bool bMaterialPass = false;
 		FTextureRHIRef Depth;
 		FTextureRHIRef Metadata;
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Retry;
 	};
 
-	void Render(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request);
+	void Render(FRDGBuilder& Graph, const FSceneView& View, const TMap<uint32, FRequest>& Requests);
+
+#if WITH_DEV_AUTOMATION_TESTS
+	int32 GetGeometryFetchCount();
+	int32 GetLayoutBuildCount();
+#endif
 }
 #endif

@@ -75,6 +75,16 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 - GPU Skin Cache または Mesh Deformer の位置バッファが必要です。インラインスキニング、CPU スキニング、Nanite メッシュは対象外です。キャッシュが使えない場合、影を消して次の取得機会を待ちます。
 - 検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.` を実行します。
 
+### 複数のキャプチャと負荷
+
+前髪と後ろ髪など、同じメッシュの部位を別々に投影するときは、部位ごとにコンポーネントを配置できます。各コンポーネントで Material Slots と投影範囲を指定してください。
+
+- 同じ親メッシュに対する描画要求が同じ BasePass 前にそろうと、変形済み頂点の取得は1回です。描画と出力 RT は個別です。別の描画要求や次のフレームには頂点バッファを持ち越しません。
+- スロットの選択結果と LOD ごとの対応表を再利用します。アセット、スロット指定、選択に使う名前、LOD の対応表が変わると作り直します。現在のマテリアルとマスクテクスチャはキャプチャごとに取得します。
+- 黒をクリア色とする RT は描画開始時にクリアします。クリア色が違う RT や描画対象がない場合は、個別に黒でクリアします。
+- MeshShadow の受け側では平行投影の直交する3軸から深度勾配を計算します。既定の品質2では1回の GatherRed で4点を比較し、端ではテクスチャ外の点を除外します。品質3・4の Tent PCF はアトラスと共通です。
+- コンポーネントの Tick は Draw Frustum を使うときだけ有効になります。キャプチャ自体は描画のタイミングに合わせて更新します。
+
 ## 実装箇所
 
 - `Source/VRM4URender/Public/VrmMeshShadowCaptureComponent.h` と `Private/VrmMeshShadowCaptureComponent.cpp` がアタッチ親の解決、投影設定、出力の所有とビューごとの更新を担当します。
@@ -89,6 +99,11 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 LWC と法線入力については `Engine/Shaders/Private/WorldSpaceMath.ush`、`DoubleFloat.ush`、`DoubleFloatOperations.ush` と、`Engine/Source/Runtime/Engine/Private/Materials/MaterialExpressionsToMIR.cpp`、`MaterialIRToHLSLTranslator.cpp`、`HLSLMaterialTranslator.cpp`、`Engine/Source/Runtime/Engine/Public/Materials/MaterialExpressionWorldPosition.h` を確認しました。スポットライトのテストでは `Engine/Source/Runtime/Engine/Private/SpotLight.cpp` と `Engine/Source/Runtime/Engine/Classes/GameFramework/Actor.h` を確認しました。
 
 以下は `Engine/Source/Runtime/` からの相対パスです。
+
+- `Engine/Private/Components/SkinnedMeshComponent.cpp`、`Engine/Classes/Engine/SkinnedAsset.h`、`Engine/Classes/Engine/SkinnedAssetCommon.h`、`Engine/Private/SkinnedAsset.cpp`
+- `Engine/Public/PrimitiveComponentId.h`、`Engine/Public/Rendering/MultiSizeIndexContainer.h`、`Engine/Classes/Components/MeshComponent.h`、`Engine/Classes/Components/ActorComponent.h`、`Engine/Private/Components/ActorComponent.cpp`、`Engine/Classes/Engine/EngineBaseTypes.h`
+- `RenderCore/Private/RenderGraphUtils.cpp`、`RenderCore/Public/RenderResource.h`、`RHI/Public/RHIResources.h`、`RHI/Public/RHIDefinitions.h`、`RHI/Private/RHI.cpp`
+- `Core/Public/Containers/ContainerAllocationPolicies.h`、`Core/Public/Templates/Atomic.h`
 
 - `Engine/Classes/Components/SkinnedMeshComponent.h`、`Engine/Classes/Components/SceneComponent.h`、`Engine/Private/Components/PoseableMeshComponent.cpp`
 - `Engine/Public/SkeletalMeshDeformerHelpers.h`、`Engine/Private/SkeletalMeshDeformerHelpers.cpp`、`Engine/Public/CachedGeometry.h`、`Engine/Public/SkeletalRenderPublic.h`

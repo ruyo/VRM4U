@@ -177,6 +177,15 @@ BEGIN_SHADER_PARAMETER_STRUCT(FMaterialPassParameters, )
 	RENDER_TARGET_BINDING_SLOTS()
 END_SHADER_PARAMETER_STRUCT()
 
+// Assigned targets can have a non-black hardware clear value.
+static ERenderTargetLoadAction ClearOnLoad(FRDGBuilder& Graph, FRDGTextureRef Target)
+{
+	if (Target->Desc.ClearValue == FClearValueBinding::Black)
+		return ERenderTargetLoadAction::EClear;
+	AddClearRenderTargetPass(Graph, Target, FLinearColor::Black);
+	return ERenderTargetLoadAction::ELoad;
+}
+
 static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextureRef Depth,
 	const FPrimitiveSceneProxy* Proxy, const FRequest& Request, const FMatrix& RelativeToShadow, TArray<FMeshBatch>&& Batches)
 {
@@ -184,7 +193,7 @@ static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextur
 	Params->View = View.ViewUniformBuffer;
 	Params->Scene = GetSceneUniformBufferRef(Graph, View);
 	Params->InstanceCulling = FInstanceCullingContext::CreateDummyInstanceCullingUniformBuffer(Graph);
-	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ERenderTargetLoadAction::ELoad);
+	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ClearOnLoad(Graph, Depth));
 	const FMatrix44f Matrix(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Request.Projector.GetLocation()) * RelativeToShadow);
 	const FIntRect Rect(FIntPoint::ZeroValue, Depth->Desc.Extent);
 	AddDrawDynamicMeshPass(Graph, RDG_EVENT_NAME("VRM.MeshShadowCapture.Material"), Params, View, Rect,
@@ -218,79 +227,39 @@ static FMatrix Projection(const FRequest& Request)
 		FPlane(0.5, 0.5, Request.Far / Range, 1));
 }
 
-static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request,
-	FRDGTextureRef Depth, const FMatrix& RelativeToShadow)
+#if WITH_DEV_AUTOMATION_TESTS
+static TAtomic<int32> GeometryFetchCount(0);
+int32 GetGeometryFetchCount() { return GeometryFetchCount.Load(); }
+#endif
+
+// Valid only while adding passes for one view family. Never cache across RDG builders.
+struct FParentGeometry
 {
-	FSceneInterface* Scene = View.Family->Scene;
-	const FPrimitiveSceneInfo* Info = Scene->GetPrimitiveSceneInfo(Request.Parent);
-	if (!Info || !Info->Proxy || Info->Proxy->IsNaniteMesh()) return false;
-	FSkeletalMeshObject* Object = FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject(Scene, Request.Parent);
+	FPrimitiveSceneProxy* Proxy = nullptr;
+	FSkeletalMeshObject* Object = nullptr;
 	FCachedGeometry Geometry;
-	if (!Object || !Object->GetCachedGeometry(Graph, Geometry)) return false;
-	const int32 LOD = Geometry.LODIndex;
-	const auto& Mesh = Object->GetSkeletalMeshRenderData();
-	if (!Mesh.LODRenderData.IsValidIndex(LOD) || !Request.Remap.IsValidIndex(LOD)) return false;
-	const auto& Data = Mesh.LODRenderData[LOD];
-	const auto* Indices = Data.MultiSizeIndexContainer.GetIndexBuffer();
-	if (!Indices || !Indices->IndexBufferRHI) return false;
 
-	const FMatrix44f LocalToShadow(Info->Proxy->GetLocalToWorld() *
-		FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
-	TArray<FDraw> Draws;
-	TArray<FMeshBatch> Batches;
-	for (const FCachedGeometry::Section& Section : Geometry.Sections)
+	void Resolve(FRDGBuilder& Graph, FSceneInterface* Scene, FPrimitiveComponentId Parent)
 	{
-		if (!Data.RenderSections.IsValidIndex(Section.SectionIndex)) continue;
-		const auto& Source = Data.RenderSections[Section.SectionIndex];
-		if (Source.bDisabled || !Source.NumTriangles) continue;
-		const auto& Map = Request.Remap[LOD];
-		const int32 Slot = Map.IsValidIndex(Section.SectionIndex) && Map[Section.SectionIndex] != INDEX_NONE
-			? Map[Section.SectionIndex] : int32(Source.MaterialIndex);
-		const auto* Mask = Request.Slots.Find(Slot);
-		if (!Mask || !Section.PositionBuffer || !Section.UVsBuffer || !Section.NumPrimitives) continue;
-		if (Request.bMaterialPass)
-		{
-			auto* Proxy = Request.Materials.FindRef(Slot);
-			const auto* VF = Object->GetSkinVertexFactory(&View, LOD, Section.SectionIndex);
-			if (!Proxy || !VF) continue;
-			Proxy->UpdateUniformExpressionCacheIfNeeded(View.GetFeatureLevel());
-			auto& Batch = Batches.AddDefaulted_GetRef();
-			Batch.MaterialRenderProxy = Proxy;
-			Batch.VertexFactory = VF;
-			Batch.LODIndex = LOD;
-			Batch.MeshIdInPrimitive = Section.SectionIndex;
-			Batch.ReverseCulling = Info->Proxy->IsLocalToWorldDeterminantNegative();
-			auto& Element = Batch.Elements[0];
-			Element.IndexBuffer = Indices;
-			Element.FirstIndex = Source.BaseIndex;
-			Element.NumPrimitives = Source.NumTriangles;
-			Element.MinVertexIndex = Source.GetVertexBufferIndex();
-			Element.MaxVertexIndex = Element.MinVertexIndex + Source.GetNumVertices() - 1;
-			Element.PrimitiveUniformBuffer = Info->Proxy->GetUniformBuffer();
-			continue;
-		}
-		FDraw& Draw = Draws.AddDefaulted_GetRef();
-		Draw.VS.Positions = Section.PositionBuffer;
-		Draw.VS.TexCoords = Section.UVsBuffer;
-		Draw.VS.UVStride = Section.UVsChannelCount;
-		Draw.VS.LocalToShadow = LocalToShadow;
-		if (Mask->IsValid()) Draw.Mask = (*Mask)->GetReferencedTexture();
-		Draw.PS.Opacity = Draw.Mask ? Draw.Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference();
-		Draw.PS.OpacitySampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI();
-		Draw.PS.Threshold = Draw.Mask ? Request.Threshold : 0.f;
-		Draw.First = Section.IndexBaseIndex;
-		Draw.Triangles = Section.NumPrimitives;
-		Draw.Vertices = Section.TotalVertexCount;
+		const auto* Info = Scene->GetPrimitiveSceneInfo(Parent);
+		if (!Info || !Info->Proxy || Info->Proxy->IsNaniteMesh()) return;
+		Object = FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject(Scene, Parent);
+		if (!Object) return;
+#if WITH_DEV_AUTOMATION_TESTS
+		++GeometryFetchCount;
+#endif
+		if (Object->GetCachedGeometry(Graph, Geometry))
+			Proxy = Info->Proxy;
 	}
-	if (!Batches.IsEmpty())
-	{
-		DrawMaterials(Graph, View, Depth, Info->Proxy, Request, RelativeToShadow, MoveTemp(Batches));
-		return true;
-	}
-	if (Draws.IsEmpty()) return false;
+};
 
+using FGeometryCache = TMap<FPrimitiveComponentId, FParentGeometry, TInlineSetAllocator<2>>;
+
+static void DrawBuiltIn(FRDGBuilder& Graph, FSceneInterface* Scene, FRDGTextureRef Depth,
+	const FIndexBuffer* Indices, TArray<FDraw>&& Draws)
+{
 	auto* Params = Graph.AllocParameters<FRasterParameters>();
-	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ERenderTargetLoadAction::ELoad);
+	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ClearOnLoad(Graph, Depth));
 	auto* ShaderMap = GetGlobalShaderMap(Scene->GetFeatureLevel());
 	TShaderMapRef<FMeshShadowCaptureVS> VS(ShaderMap);
 	TShaderMapRef<FMeshShadowCapturePS> PS(ShaderMap);
@@ -316,45 +285,148 @@ static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequ
 			Cmd.DrawIndexedPrimitive(Buffer, 0, 0, Draw.Vertices, Draw.First, Draw.Triangles, 1);
 		}
 	});
+}
+
+static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request,
+	FRDGTextureRef Depth, const FMatrix& RelativeToShadow, const FParentGeometry& Parent)
+{
+	if (!Parent.Proxy) return false;
+	const int32 LOD = Parent.Geometry.LODIndex;
+	const auto& Mesh = Parent.Object->GetSkeletalMeshRenderData();
+	const auto& Layout = *Request.Layout;
+	if (!Mesh.LODRenderData.IsValidIndex(LOD) || !Layout.Remap.IsValidIndex(LOD)) return false;
+	const auto& Data = Mesh.LODRenderData[LOD];
+	const auto* Indices = Data.MultiSizeIndexContainer.GetIndexBuffer();
+	if (!Indices || !Indices->IndexBufferRHI) return false;
+	const auto& Map = Layout.Remap[LOD];
+
+	auto ForEachSection = [&](auto&& AddSection)
+	{
+		for (const FCachedGeometry::Section& Section : Parent.Geometry.Sections)
+		{
+			if (!Section.PositionBuffer || !Section.UVsBuffer || !Section.NumPrimitives ||
+				!Data.RenderSections.IsValidIndex(Section.SectionIndex)) continue;
+			const auto& Source = Data.RenderSections[Section.SectionIndex];
+			if (Source.bDisabled || !Source.NumTriangles) continue;
+			const int32 Remapped = Map.IsValidIndex(Section.SectionIndex) ? Map[Section.SectionIndex] : INDEX_NONE;
+			const int32 Slot = Layout.BindingBySlot.IsValidIndex(Remapped) ? Remapped : int32(Source.MaterialIndex);
+			if (!Layout.BindingBySlot.IsValidIndex(Slot)) continue;
+			const int32 Binding = Layout.BindingBySlot[Slot];
+			if (Binding != INDEX_NONE) AddSection(Section, Source, Request.Bindings[Binding]);
+		}
+	};
+
+	if (Request.bMaterialPass)
+	{
+		TArray<FMeshBatch> Batches;
+		ForEachSection([&](const auto& Section, const auto& Source, const FSlotBinding& Binding)
+		{
+			if (!Binding.Material) return;
+			const auto* VF = Parent.Object->GetSkinVertexFactory(&View, LOD, Section.SectionIndex);
+			if (!VF) return;
+			Binding.Material->UpdateUniformExpressionCacheIfNeeded(View.GetFeatureLevel());
+			auto& Batch = Batches.AddDefaulted_GetRef();
+			Batch.MaterialRenderProxy = Binding.Material;
+			Batch.VertexFactory = VF;
+			Batch.LODIndex = LOD;
+			Batch.MeshIdInPrimitive = Section.SectionIndex;
+			Batch.ReverseCulling = Parent.Proxy->IsLocalToWorldDeterminantNegative();
+			auto& Element = Batch.Elements[0];
+			Element.IndexBuffer = Indices;
+			Element.FirstIndex = Source.BaseIndex;
+			Element.NumPrimitives = Source.NumTriangles;
+			Element.MinVertexIndex = Source.GetVertexBufferIndex();
+			Element.MaxVertexIndex = Element.MinVertexIndex + Source.GetNumVertices() - 1;
+			Element.PrimitiveUniformBuffer = Parent.Proxy->GetUniformBuffer();
+		});
+		if (Batches.IsEmpty()) return false;
+		DrawMaterials(Graph, View, Depth, Parent.Proxy, Request, RelativeToShadow, MoveTemp(Batches));
+		return true;
+	}
+
+	const FMatrix44f LocalToShadow(Parent.Proxy->GetLocalToWorld() *
+		FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
+	TArray<FDraw> Draws;
+	ForEachSection([&](const auto& Section, const auto&, const FSlotBinding& Binding)
+	{
+		FDraw& Draw = Draws.AddDefaulted_GetRef();
+		Draw.VS.Positions = Section.PositionBuffer;
+		Draw.VS.TexCoords = Section.UVsBuffer;
+		Draw.VS.UVStride = Section.UVsChannelCount;
+		Draw.VS.LocalToShadow = LocalToShadow;
+		if (Binding.Mask.IsValid()) Draw.Mask = Binding.Mask->GetReferencedTexture();
+		Draw.PS.Opacity = Draw.Mask ? Draw.Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference();
+		Draw.PS.OpacitySampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI();
+		Draw.PS.Threshold = Draw.Mask ? Request.Threshold : 0.f;
+		Draw.First = Section.IndexBaseIndex;
+		Draw.Triangles = Section.NumPrimitives;
+		Draw.Vertices = Section.TotalVertexCount;
+	});
+	if (Draws.IsEmpty()) return false;
+	DrawBuiltIn(Graph, View.Family->Scene, Depth, Indices, MoveTemp(Draws));
 	return true;
 }
 
-void Render(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request)
+static void WriteProjection(FRDGBuilder& Graph, FRDGTextureRef Depth, FRDGTextureRef Meta,
+	const FRequest& Request, const FMatrix& Matrix)
+{
+	const FVector Origin = Request.Projector.GetLocation();
+	const FVector3f High(Origin), Low(Origin - FVector(High));
+	// Source 6 is orthographic reversed Z. The sampler handles it like the other reversed projections.
+	FVector4f Rows[VrmShadowAtlas::Columns];
+	Rows[0] = FVector4f(1, 6, 0, 0);
+	Rows[1] = FVector4f(0, 0, Depth->Desc.Extent.X, Depth->Desc.Extent.Y);
+	Rows[2] = FVector4f(0, 0, 1, 1);
+	for (int32 I = 0; I < 4; ++I)
+		Rows[3+I] = FVector4f(Matrix.M[I][0], Matrix.M[I][1], Matrix.M[I][2], Matrix.M[I][3]);
+	Rows[7] = FVector4f(High, Request.Quality);
+	Rows[8] = FVector4f(Low, 0);
+	Rows[9] = FVector4f(FVector3f(Request.Projector.GetRotation().GetForwardVector()), 0);
+	VrmShadowAtlas::WriteMetadata(Graph, Meta, Rows, ClearOnLoad(Graph, Meta));
+}
+
+static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request, FGeometryCache& Parents)
 {
 	if (!Request.Depth || !Request.Metadata || Request.Depth == Request.Metadata) return;
 	auto* Depth = RegisterExternalTexture(Graph, Request.Depth, TEXT("VRM.MeshShadowCaptureDepth"));
 	auto* Meta = RegisterExternalTexture(Graph, Request.Metadata, TEXT("VRM.MeshShadowCaptureProjection"));
 	Graph.UseInternalAccessMode(Depth);
 	Graph.UseInternalAccessMode(Meta);
-	AddClearRenderTargetPass(Graph, Depth, FLinearColor::Black);
-	AddClearRenderTargetPass(Graph, Meta, FLinearColor::Black);
-	if (Request.Parent.IsValid() && !Request.Slots.IsEmpty())
+	bool bDrawn = false;
+	if (Request.Parent.IsValid() && !Request.Bindings.IsEmpty())
 	{
-		const FMatrix Matrix = Projection(Request);
-		if (DrawSections(Graph, View, Request, Depth, Matrix))
+		auto* Parent = Parents.Find(Request.Parent);
+		if (!Parent)
 		{
-			const FVector Origin = Request.Projector.GetLocation();
-			const FVector3f High(Origin), Low(Origin - FVector(High));
-			// Source 6 is orthographic reversed Z. The sampler handles it like the other reversed projections.
-			FVector4f Rows[VrmShadowAtlas::Columns];
-			Rows[0] = FVector4f(1, 6, 0, 0);
-			Rows[1] = FVector4f(0, 0, Depth->Desc.Extent.X, Depth->Desc.Extent.Y);
-			Rows[2] = FVector4f(0, 0, 1, 1);
-			for (int32 I = 0; I < 4; ++I)
-				Rows[3+I] = FVector4f(Matrix.M[I][0], Matrix.M[I][1], Matrix.M[I][2], Matrix.M[I][3]);
-			Rows[7] = FVector4f(High, Request.Quality);
-			Rows[8] = FVector4f(Low, 0);
-			Rows[9] = FVector4f(FVector3f(Request.Projector.GetRotation().GetForwardVector()), 0);
-			VrmShadowAtlas::WriteMetadata(Graph, Meta, Rows);
+			Parent = &Parents.Add(Request.Parent);
+			Parent->Resolve(Graph, View.Family->Scene, Request.Parent);
+		}
+		const FMatrix Matrix = Projection(Request);
+		bDrawn = DrawSections(Graph, View, Request, Depth, Matrix, *Parent);
+		if (bDrawn)
+		{
+			WriteProjection(Graph, Depth, Meta, Request, Matrix);
 		}
 		else if (Request.Retry)
 		{
 			Request.Retry->Store(true);
 		}
 	}
+	if (!bDrawn)
+	{
+		AddClearRenderTargetPass(Graph, Depth, FLinearColor::Black);
+		AddClearRenderTargetPass(Graph, Meta, FLinearColor::Black);
+	}
 	// Material TextureObject reads in the base pass are outside RDG parameter tracking.
 	Graph.UseExternalAccessMode(Depth, ERHIAccess::SRVMask);
 	Graph.UseExternalAccessMode(Meta, ERHIAccess::SRVMask);
+}
+
+void Render(FRDGBuilder& Graph, const FSceneView& View, const TMap<uint32, FRequest>& Requests)
+{
+	FGeometryCache Parents;
+	for (const auto& Pair : Requests)
+		RenderCapture(Graph, View, Pair.Value, Parents);
 }
 }
 #endif
