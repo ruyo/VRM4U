@@ -207,7 +207,9 @@ static void LocalCopyFilter(FRDGBuilder& GraphBuilder, FSceneView& InView, const
 #else
 		RDG_EVENT_SCOPE_STAT(GraphBuilder, VRM4U, "VRM4U::Copy");
 #endif
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		RDG_GPU_STAT_SCOPE(GraphBuilder, VRM4U);
+#endif
 		SCOPED_NAMED_EVENT(VRM4U, FColor::Emerald);
 
 		// RenderTargets の0番目を取得

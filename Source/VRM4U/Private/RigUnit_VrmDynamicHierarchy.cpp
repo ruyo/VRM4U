@@ -3,6 +3,7 @@
 
 #include "RigUnit_VrmDynamicHierarchy.h"
 #include "Engine/SkeletalMesh.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Rigs/RigHierarchyController.h"
 #include "Units/RigUnitContext.h"
 #include "ControlRig.h"
@@ -36,8 +37,11 @@ FRigUnit_VRMInitControllerTransform_Execute() {
 	if (assetList == nullptr) return;
 	//Controller->
 
-	TArray<FRigControlElement*> controlList = ExecuteContext.Hierarchy->GetControls();
-	TArray<FRigNullElement*> nullList = ExecuteContext.Hierarchy->GetNulls();
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+	const auto nullList = ExecuteContext.Hierarchy->GetNulls();
+#else
+	const auto& nullList = ExecuteContext.Hierarchy->GetNullElements();
+#endif
 	//contollerList[0]->GetNameString();
 
 	//ExecuteContext.Hierarchy->SetInitialGlobalTransform
@@ -86,10 +90,6 @@ FRigUnit_VRMInitControllerTransform_Execute() {
 		elemInitTransformList.Add(a, refPose[index]);
 	}
 
-	for (auto& c : controlList) {
-		//ExecuteContext.Hierarchy->SetInitialLocalTransform(c->GetKey(), FTransform::Identity);
-		//ExecuteContext.Hierarchy->SetLocalTransform(c->GetKey(), FTransform::Identity);
-	}
 	for (auto& c : nullList) {
 		auto *f = elemInitTransformList.Find(c->GetKey());
 		if (f) {
@@ -128,7 +128,11 @@ FRigUnit_VRMGenerateBoneToControlTable_Execute()
 	if (assetList == nullptr) return;
 	//Controller->
 
-	TArray<FRigControlElement*> controllerList = ExecuteContext.Hierarchy->GetControls();
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+	const auto controllerList = ExecuteContext.Hierarchy->GetControls();
+#else
+	const auto& controllerList = ExecuteContext.Hierarchy->GetControlElements();
+#endif
 	//contollerList[0]->GetNameString();
 
 	//ExecuteContext.Hierarchy->SetInitialGlobalTransform

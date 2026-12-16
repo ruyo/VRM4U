@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Components/SceneCaptureComponent2D.h"
+#include "Misc/EngineVersionComparison.h"
 #include "VrmSceneCaptureComponent.generated.h"
 
 //DECLARE_LOG_CATEGORY_EXTERN(LogCineCapture, Log, All);
@@ -140,7 +141,7 @@ public:
 	UPROPERTY(Transient, DuplicateTransient, BlueprintReadOnly, Category="Capture Settings|Shadow")
 	TObjectPtr<UTextureRenderTarget2D> ShadowProjectionData;
 
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
 	virtual void UpdateSceneCaptureContents(FSceneInterface* Scene, ISceneRenderBuilder& SceneRenderBuilder) override;
 #endif
 

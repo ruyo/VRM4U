@@ -4,6 +4,7 @@
 #include "SceneViewExtension.h"
 //#include "Runtime/Engine/Public/SceneView.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "TextureResource.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "ScreenPass.h"

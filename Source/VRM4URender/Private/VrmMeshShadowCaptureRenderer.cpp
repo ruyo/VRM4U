@@ -9,6 +9,7 @@
 #include "GlobalShader.h"
 #include "PipelineStateCache.h"
 #include "InstanceCulling/InstanceCullingContext.h"
+#include "MaterialDomain.h"
 #include "MeshMaterialShader.h"
 #include "MeshPassProcessor.h"
 #include "MeshPassProcessor.inl"

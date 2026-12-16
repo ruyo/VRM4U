@@ -63,7 +63,6 @@ class FVRM4URenderModule : public FDefaultModuleImpl
 	bool bIsPlay = false;
 
 public:
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "VRM4U")
 	TMap<TObjectPtr<UTextureRenderTarget2D>, TEnumAsByte<EVRM4U_CaptureSource> > CaptureList;
 
 

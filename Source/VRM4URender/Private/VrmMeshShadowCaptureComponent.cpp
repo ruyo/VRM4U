@@ -11,6 +11,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "SceneView.h"
 #include "SceneViewExtension.h"
 #include "SceneInterface.h"
 #include "TextureResource.h"

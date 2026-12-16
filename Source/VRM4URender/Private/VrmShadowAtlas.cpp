@@ -266,7 +266,7 @@ static void GatherConventional(FRDGBuilder& Graph, const FVisibleLightInfo& Visi
 static FIntPoint TableOffset(const FVirtualShadowMapUniformParameters& UB, const FTile& T)
 {
 	uint32 Slots = 1;
-#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 9, 0)
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
 	Slots = FMath::RoundUpToPowerOfTwo(uint32(VSM_MAX_SINGLE_PAGE_SHADOW_MAPS) /
 		(uint32(VSM_LEVEL0_DIM_PAGES_XY) * VSM_LEVEL0_DIM_PAGES_XY) + 1u);
 #endif
