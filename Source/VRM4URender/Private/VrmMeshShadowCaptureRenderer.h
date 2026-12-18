@@ -2,12 +2,14 @@
 #include "CoreMinimal.h"
 #include "Misc/EngineVersionComparison.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "PrimitiveComponentId.h"
 #include "RenderGraphFwd.h"
 #include "RHIResources.h"
 
 class FSceneView;
+class FPrimitiveSceneProxy;
+class FSkeletalMeshObject;
 class FMaterialRenderProxy;
 
 namespace VrmMeshShadowCapture
@@ -29,6 +31,10 @@ namespace VrmMeshShadowCapture
 	struct FRequest
 	{
 		FPrimitiveComponentId Parent;
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		const FPrimitiveSceneProxy* ParentProxy = nullptr;
+		const FSkeletalMeshObject* MeshObject = nullptr;
+#endif
 		FTransform Projector;
 		float Width = 35;
 		float Near = 0;

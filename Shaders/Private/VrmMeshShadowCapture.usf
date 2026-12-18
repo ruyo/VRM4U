@@ -10,15 +10,39 @@ Texture2D VrmOpacity;
 SamplerState VrmOpacitySampler;
 float TranslucentThreshold;
 
-void MeshShadowCaptureVS(FVertexFactoryInput Input, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
+// Plain GPU skin inputs in UE 5.4 omit SV_VertexID.
+#define VRM_SHADOW_EXPLICIT_VERTEX_ID (VRM_SHADOW_LEGACY_LOCAL_POSITION && GPU_SKINNED_MESH_FACTORY && !GPUSKIN_MORPH_BLEND && !GPUSKIN_APEX_CLOTH)
+void MeshShadowCaptureVS(FVertexFactoryInput Input,
+#if VRM_SHADOW_EXPLICIT_VERTEX_ID
+	uint VertexIndex : SV_VertexID,
+#endif
+	out float4 position : SV_Position, out float2 uv : TEXCOORD0)
 {
 	ResolvedView = ResolveView();
 	FVertexFactoryIntermediates Factory = GetVertexFactoryIntermediates(Input);
+#if VRM_SHADOW_LEGACY_LOCAL_POSITION
+	// UE 5.4 provides no common instance-space accessor. Keep the shadow in mesh space.
+#if GPU_SKINNED_MESH_FACTORY
+	float3 p = SkinPosition(Input, Factory);
+#if GPUSKIN_APEX_CLOTH
+	if (IsSimulatedVertex(Factory.ClothVertexInfluences[0]))
+	{
+		float3 cloth = mul(float4(Factory.SimulatedPosition.xyz, 1), ClothToLocal).xyz;
+		p = lerp(p, cloth, ClothBlendWeight * Factory.SimulatedPosition.w);
+	}
+#endif
+#else
+	float3 p = Input.Position.xyz;
+#endif
+#else
 	float3 p = VertexFactoryGetInstanceSpacePosition(Input, Factory);
+#endif
 	float4 shadow = mul(float4(p, 1), TranslatedToShadow);
 	position = float4(shadow.xy * float2(2, -2) + float2(-1, 1), shadow.z, 1);
 	// The default surface material need not use UV0. Fetch it independently of material interpolators.
-#if GPU_SKINNED_MESH_FACTORY
+#if VRM_SHADOW_EXPLICIT_VERTEX_ID
+	uv = VrmUVs[VertexIndex * VrmUVStride];
+#elif GPU_SKINNED_MESH_FACTORY
 	uv = VrmUVs[Input.VertexID * VrmUVStride];
 #else
 	uv = VrmUVs[Input.VertexId * VrmUVStride];

@@ -1,7 +1,7 @@
 // VRM4U Copyright (c) 2021-2026 Haruyoshi Yamamoto. This software is released under the MIT License.
 #include "VrmMeshShadowCaptureRenderer.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "VrmShadowAtlas.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalRenderResources.h"
@@ -19,10 +19,10 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RHITextureReference.h"
 #include "SceneInterface.h"
-#if UE_VERSION_OLDER_THAN(5, 8, 0)
-#include "SkeletalMeshSceneProxy.h"
-#else
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
 #include "SkeletalMeshDeformerHelpers.h"
+#elif !UE_VERSION_OLDER_THAN(5, 5, 0)
+#include "SkeletalMeshSceneProxy.h"
 #endif
 #include "SkeletalRenderPublic.h"
 
@@ -75,6 +75,7 @@ public:
 	{
 		FMeshMaterialShader::ModifyCompilationEnvironment(P, Env);
 		Env.SetDefine(TEXT("SCENE_TEXTURES_DISABLED"), 1);
+		Env.SetDefine(TEXT("VRM_SHADOW_LEGACY_LOCAL_POSITION"), UE_VERSION_OLDER_THAN(5, 5, 0) ? 1 : 0);
 	}
 
 	void GetShaderBindings(const FScene* Scene, ERHIFeatureLevel::Type Level, const FPrimitiveSceneProxy* Proxy,
@@ -88,8 +89,8 @@ public:
 		{
 			OutBindings.Add(UVs, BuiltIn->UVs.GetReference());
 			OutBindings.Add(UVStride, BuiltIn->UVStride);
-			OutBindings.Add(Opacity, BuiltIn->Mask ? BuiltIn->Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference());
-			OutBindings.Add(OpacitySampler, TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI());
+			OutBindings.AddTexture(Opacity, OpacitySampler, TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI(),
+				BuiltIn->Mask ? BuiltIn->Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference());
 		}
 	}
 
@@ -228,13 +229,17 @@ static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextur
 		? FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Request.Projector.GetLocation()) * RelativeToShadow
 		: Proxy->GetLocalToWorld() * FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
 	const FIntRect Rect(FIntPoint::ZeroValue, Depth->Desc.Extent);
-	AddDrawDynamicMeshPass(Graph, RDG_EVENT_NAME("VRM.MeshShadowCapture.Material"), Params, View, Rect,
-		[&View, Proxy, Matrix, Threshold = Request.Threshold, Retry = Request.Retry, Batches = MoveTemp(Batches)](FDynamicPassMeshDrawListContext* Context)
+	auto BuildPass = [&View, Proxy, Matrix, Threshold = Request.Threshold, Retry = Request.Retry, Batches = MoveTemp(Batches)](FDynamicPassMeshDrawListContext* Context)
 	{
 		FMaterialProcessor Processor(View, Context, Matrix, Threshold, *Retry);
 		for (const FMeshBatch& Batch : Batches)
 			Processor.AddMeshBatch(Batch, ~0ull, Proxy);
-	}, true, true);
+	};
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+	AddDrawDynamicMeshPass(Graph, RDG_EVENT_NAME("VRM.MeshShadowCapture.Material"), Params, View, Rect, BuildPass, true);
+#else
+	AddDrawDynamicMeshPass(Graph, RDG_EVENT_NAME("VRM.MeshShadowCapture.Material"), Params, View, Rect, BuildPass, true, true);
+#endif
 }
 
 // Relative world -> UV, reversed linear depth, 1. No absolute translation in the float matrix.
@@ -263,16 +268,22 @@ struct FParentMesh
 	const FSkeletalMeshObject* Object = nullptr;
 	int32 LOD = INDEX_NONE;
 
-	void Resolve(FSceneInterface* Scene, FPrimitiveComponentId Parent)
+	void Resolve(FSceneInterface* Scene, const FRequest& Request)
 	{
-		const auto* Info = Scene->GetPrimitiveSceneInfo(Parent);
+		const auto* Info = Scene->GetPrimitiveSceneInfo(Request.Parent);
 		if (!Info || !Info->Proxy || Info->Proxy->IsNaniteMesh()) return;
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		// 5.4 lacks IsSkinnedMesh(). Only use the mesh object paired with this exact proxy.
+		if (Info->Proxy != Request.ParentProxy) return;
+		Object = Request.MeshObject;
+#else
 		if (!Info->Proxy->IsSkinnedMesh()) return;
 		Object = static_cast<const FSkeletalMeshSceneProxy*>(Info->Proxy)->GetMeshObject();
+#endif
 		if (!Object || Object->IsCPUSkinned()) return;
 #else
-		Object = FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject(Scene, Parent);
+		Object = FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject(Scene, Request.Parent);
 		if (!Object) return;
 #endif
 		if (!Object->HaveValidDynamicData()) return;
@@ -337,6 +348,11 @@ static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequ
 		Element.MinVertexIndex = Source.GetVertexBufferIndex();
 		Element.MaxVertexIndex = Element.MinVertexIndex + Source.GetNumVertices() - 1;
 		Element.PrimitiveUniformBuffer = Parent.Proxy->GetUniformBuffer();
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		// The 5.4 passthrough VF binds Skin Cache / deformer streams from the batch element.
+		Element.VertexFactoryUserData = const_cast<FSkinBatchVertexFactoryUserData*>(
+			Parent.Object->GetVertexFactoryUserData(LOD, SectionIndex, ESkinVertexFactoryMode::Default));
+#endif
 		if (!Request.bMaterialPass)
 		{
 			auto* BuiltIn = Graph.AllocObject<FBuiltInData>();
@@ -383,7 +399,7 @@ static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FReq
 		if (!Parent)
 		{
 			Parent = &Parents.Add(Request.Parent);
-			Parent->Resolve(View.Family->Scene, Request.Parent);
+			Parent->Resolve(View.Family->Scene, Request);
 		}
 		const FMatrix Matrix = Projection(Request);
 		bDrawn = DrawSections(Graph, View, Request, Depth, Matrix, *Parent);

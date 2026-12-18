@@ -1,6 +1,6 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/EngineVersionComparison.h"
-#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 5, 0)
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "VrmMeshShadowCaptureComponent.h"
 #include "VrmMeshShadowCaptureRenderer.h"
 #include "VrmPoseableMeshComponent.h"

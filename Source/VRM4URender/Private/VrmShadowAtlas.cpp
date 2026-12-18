@@ -1,6 +1,6 @@
 #include "VrmShadowAtlas.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "GlobalShader.h"
 #include "PixelShaderUtils.h"
 #include "RenderGraphUtils.h"

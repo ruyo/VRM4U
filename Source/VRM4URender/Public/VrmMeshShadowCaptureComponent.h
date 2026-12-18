@@ -18,7 +18,7 @@ enum class EVrmMeshShadowCaptureMaterialMode : uint8
 	Dedicated UMETA(DisplayName = "Use Shadow Material")
 };
 
-/** Orthographic shadow of selected material slots on the nearest skinned mesh ancestor (UE 5.5+).
+/** Orthographic shadow of selected material slots on the nearest skinned mesh ancestor (UE 5.4+).
  *  The capture projects along its own local +X. Intermediate scene components are supported. */
 UCLASS(BlueprintType, ClassGroup=VRM4U, meta=(BlueprintSpawnableComponent))
 class VRM4URENDER_API UVrmMeshShadowCaptureComponent : public USceneComponent

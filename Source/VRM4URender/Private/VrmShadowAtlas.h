@@ -2,7 +2,7 @@
 #include "CoreMinimal.h"
 #include "Misc/EngineVersionComparison.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+#if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "RenderGraphFwd.h"
 #include "RHIDefinitions.h"
 class FPostOpaqueRenderParameters;

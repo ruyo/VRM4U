@@ -1,6 +1,6 @@
 # VrmMeshShadowCaptureComponent の使い方
 
-UE 5.5 以降の Windows / D3D12 / SM6 を対象とします。ライトや追加のメッシュ、SceneCapture2D は不要です。Vrm Scene Capture のシャドウアトラスは UE 5.8 以降が対象です。
+UE 5.4 以降の Windows / D3D12 / SM6 を対象とします。ライトや追加のメッシュ、SceneCapture2D は不要です。Vrm Scene Capture のシャドウアトラスは UE 5.8 以降が対象です。
 
 ## 前髪から顔に影を落とす
 
@@ -95,13 +95,19 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 - `Shaders/Private/VrmShadowAtlas.ush` が参照関数、`VrmShadowMask.usf` が画面空間のマスク計算です。
 - `Source/VRM4URender/Private/VrmMeshShadowCaptureTest.cpp` と `VrmShadowAtlasTest.cpp` が自動テストです。
 
-### UE 5.5 以降の互換処理
+### UE 5.4 以降の互換処理
 
-UE 5.5～5.7 は `FSkeletalMeshSceneProxy::GetMeshObject`、5.8 以降は `FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject` で親を取得します。全モードで `GetSkinVertexFactory` を使ってセクション単位の `FMeshBatch` を作ります。親が変形済みの頂点バッファを使っていれば UE が再利用し、インラインスキニングなら影用の頂点シェーダーでスキニングします。組み込み描画は UV0 を静的頂点バッファから取得します。
+UE 5.4 では親の `USkinnedMeshComponent` から描画要求ごとに MeshObject とシーンプロキシを取得し、描画時にプロキシが一致する場合だけ使用します。Skin Cache や Mesh Deformer の頂点ストリームは `GetVertexFactoryUserData` を通してセクションごとに渡します。組み込み用シェーダーはメッシュのローカル座標を使い、通常の GPU スキニングでは頂点 ID を明示的に受け取ります。
+
+UE 5.5～5.7 は `FSkeletalMeshSceneProxy::GetMeshObject`、5.8 以降は `FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject` で親を取得します。
+
+全モードで `GetSkinVertexFactory` を使ってセクション単位の `FMeshBatch` を作ります。親が変形済みの頂点バッファを使っていれば UE が再利用し、インラインスキニングなら影用の頂点シェーダーでスキニングします。組み込み描画は UV0 を静的頂点バッファから取得します。
 
 描画データが未準備の場合は深度と投影情報をクリアし、次に描画できるビューで再試行します。通常は次のフレームです。再試行フラグが立った場合は同一フレーム内の別ビューでも更新します。
 
 互換処理では `Engine/Source/Runtime/Engine/` 以下の `Public/SkeletalMeshSceneProxy.h`、`Public/SkeletalRenderPublic.h`、`Private/SkeletalRenderGPUSkin.cpp`、`Private/SkeletalMeshDeformerHelpers.cpp`、`Public/SceneViewExtension.h`、`Public/MaterialShared.h`、`Public/Materials/Material.h` のほか、`Engine/Shaders/Private/GpuSkinVertexFactory.ush` と `LocalVertexFactory.ush` を参照しています。
+
+UE 5.4 の頂点ストリームと描画パスについては `Engine/Source/Runtime/` 以下の `Engine/Classes/Components/SkinnedMeshComponent.h`、`Engine/Private/SkeletalMesh.cpp`、`Engine/Private/LocalVertexFactory.cpp`、`Renderer/Public/MeshDrawShaderBindings.h`、`Renderer/Public/MeshPassProcessor.inl` も参照しています。
 
 ### 参照した UE 5.8 ソース
 
