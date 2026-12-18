@@ -24,6 +24,7 @@
 
 
 #if WITH_EDITOR
+#include "Editor.h"
 #include "IPersonaToolkit.h"
 #include "PersonaModule.h"
 #include "Modules/ModuleManager.h"
@@ -135,6 +136,16 @@ namespace {
 		return NewPoseName;
 	}
 #else
+	bool AddPoseCurveMetaData(USkeleton* Skeleton, FName Name)
+	{
+#if UE_VERSION_OLDER_THAN(5,5,0)
+		return Skeleton->AddCurveMetaData(Name);
+#else
+		// UnrealEditor -game has no editor transaction buffer.
+		return Skeleton->AddCurveMetaData(Name, /*bTransact=*/GEditor != nullptr);
+#endif
+	}
+
 	FName GetUniquePoseName(USkeleton* Skeleton, const FString& Name, bool bFind = false)
 	{
 		if (Skeleton == nullptr) {
@@ -165,7 +176,7 @@ namespace {
 			if (NameIndex == 1) {
 				NewName = *Name;
 			}
-		} while (Skeleton->AddCurveMetaData(NewName) == false);
+		} while (!AddPoseCurveMetaData(Skeleton, NewName));
 
 
 		return NewName;
@@ -359,7 +370,7 @@ namespace {
 #if UE_VERSION_OLDER_THAN(5,3,0)
 			Skeleton->AccumulateCurveMetaData(CurveName.DisplayName, false, true);
 #elif UE_VERSION_OLDER_THAN(5,7,0)
-			Skeleton->AddCurveMetaData(CurveName);
+			AddPoseCurveMetaData(Skeleton, CurveName);
 			if (UAnimCurveMetaData* CurveMetaData =
 				Skeleton->GetAssetUserData<UAnimCurveMetaData>())
 			{

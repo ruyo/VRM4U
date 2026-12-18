@@ -23,6 +23,10 @@
 
 #if WITH_EDITOR
 
+#if !UE_VERSION_OLDER_THAN(5,5,0)
+#include "Editor.h"
+#endif
+
 #if UE_VERSION_OLDER_THAN(5,8,0)
 #else
 #include "MeshDescription.h"
@@ -549,14 +553,22 @@ bool VRMConverter::ConvertMorphTarget(UVrmAssetListObject *vrmAssetList) {
 	//MorphLODModelsPerTargetName
 #endif
 
+	USkeleton* Skeleton = VRMGetSkeleton(sk);
 	for (auto name : MorphNameList) {
-		FCurveMetaData* FoundCurveMetaData = VRMGetSkeleton(sk)->GetCurveMetaData(*name);
+#if WITH_EDITOR && !UE_VERSION_OLDER_THAN(5,5,0)
+		// UnrealEditor -game has no GEditor. Create the curve without an undo transaction.
+		if (!GEditor)
+		{
+			Skeleton->AddCurveMetaData(*name, /*bTransact=*/false);
+		}
+#endif
+		FCurveMetaData* FoundCurveMetaData = Skeleton->GetCurveMetaData(*name);
 		if (FoundCurveMetaData) {
 			FoundCurveMetaData->Type.bMorphtarget = true;
 			continue;
 		}
 
-		VRMGetSkeleton(sk)->AccumulateCurveMetaData(*name, false, true);
+		Skeleton->AccumulateCurveMetaData(*name, false, true);
 	}
 
 #if WITH_EDITOR
