@@ -16,8 +16,9 @@
 #include "SceneInterface.h"
 #include "TextureResource.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAssetCommon.h"
 #include "RHITextureReference.h"
 
 namespace VrmMeshShadowCapture
@@ -186,6 +187,10 @@ public:
 		});
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+	virtual void SetupViewFamily(FSceneViewFamily&) override {}
+	virtual void SetupView(FSceneViewFamily&, FSceneView&) override {}
+#endif
 	virtual void BeginRenderViewFamily(FSceneViewFamily& Family) override
 	{
 		if (!Family.Scene || Family.Views.IsEmpty() || Family.EngineShowFlags.HitProxies) return;
@@ -268,7 +273,7 @@ UVrmMeshShadowCaptureComponent::UVrmMeshShadowCaptureComponent()
 void UVrmMeshShadowCaptureComponent::OnRegister()
 {
 	Super::OnRegister();
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 	if (!FApp::CanEverRender() || GUsingNullRHI || !GetWorld() || !GetWorld()->Scene ||
 		GetWorld()->Scene->GetFeatureLevel() < ERHIFeatureLevel::SM5) return;
 	bRequested = true;
@@ -282,7 +287,7 @@ void UVrmMeshShadowCaptureComponent::OnRegister()
 
 void UVrmMeshShadowCaptureComponent::OnUnregister()
 {
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 	if (Extension)
 	{
 		Extension->Remove(this);
@@ -312,7 +317,7 @@ void UVrmMeshShadowCaptureComponent::CaptureShadow()
 
 bool UVrmMeshShadowCaptureComponent::EnsureTargets()
 {
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 	if (RT_ShadowDepth && RT_ShadowDepth == RT_ShadowProjectionData) return false;
 	auto Prepare = [this](UTextureRenderTarget2D* Assigned, TObjectPtr<UTextureRenderTarget2D>& Owned,
 		TObjectPtr<UTextureRenderTarget2D>& Output, int32 X, int32 Y, EPixelFormat Format)

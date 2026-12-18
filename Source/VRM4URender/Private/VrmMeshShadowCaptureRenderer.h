@@ -2,7 +2,7 @@
 #include "CoreMinimal.h"
 #include "Misc/EngineVersionComparison.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 #include "PrimitiveComponentId.h"
 #include "RenderGraphFwd.h"
 #include "RHIResources.h"
@@ -46,7 +46,8 @@ namespace VrmMeshShadowCapture
 	void Render(FRDGBuilder& Graph, const FSceneView& View, const TMap<uint32, FRequest>& Requests);
 
 #if WITH_DEV_AUTOMATION_TESTS
-	int32 GetGeometryFetchCount();
+	int32 GetParentResolveCount();
+	const TCHAR* GetLastVertexFactoryName();
 	int32 GetLayoutBuildCount();
 #endif
 }

@@ -1,4 +1,38 @@
 #include "VrmShadowAtlas.h"
+
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+#include "GlobalShader.h"
+#include "PixelShaderUtils.h"
+#include "RenderGraphUtils.h"
+
+// MeshShadow and the shadow atlas share the projection texture layout and upload pass.
+namespace VrmShadowAtlas
+{
+class FMetadataPS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FMetadataPS);
+	SHADER_USE_PARAMETER_STRUCT(FMetadataPS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Rows)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FMetadataPS, "/VRM4UShaders/Private/VrmShadowAtlas.usf", "CopyMetadataPS", SF_Pixel);
+
+void WriteMetadata(FRDGBuilder& Graph, FRDGTextureRef Meta, TConstArrayView<FVector4f> Rows, ERenderTargetLoadAction LoadAction)
+{
+	check(Rows.Num() > 0 && Rows.Num() % Columns == 0 && Rows.Num() <= Columns * MaxTiles);
+	auto* P = Graph.AllocParameters<FMetadataPS::FParameters>();
+	P->Rows = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("VRM.ShadowRows"), sizeof(FVector4f), Rows.Num(), Rows.GetData(), Rows.Num() * sizeof(FVector4f)));
+	P->RenderTargets[0] = FRenderTargetBinding(Meta, LoadAction);
+	auto* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+	TShaderMapRef<FMetadataPS> Shader(ShaderMap);
+	FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("VRM.ShadowProjectionData"), Shader, P,
+		FIntRect(0,0,Columns,Rows.Num() / Columns));
+}
+}
+#endif
+
 #if !UE_VERSION_OLDER_THAN(5, 8, 0)
 #include "VrmSceneCaptureComponent.h"
 #include "Components/LightComponent.h"
@@ -7,8 +41,6 @@
 #include "EngineUtils.h"
 #include "HAL/IConsoleManager.h"
 #include "LightSceneProxy.h"
-#include "PixelShaderUtils.h"
-#include "RenderGraphUtils.h"
 #include "ScenePrivate.h"
 #include "SceneViewExtension.h"
 #include "ShadowRendering.h"
@@ -103,17 +135,6 @@ class FDepthPS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 };
 IMPLEMENT_GLOBAL_SHADER(FDepthPS, "/VRM4UShaders/Private/VrmShadowAtlas.usf", "CopyDepthPS", SF_Pixel);
-
-class FMetadataPS : public FGlobalShader
-{
-	DECLARE_GLOBAL_SHADER(FMetadataPS);
-	SHADER_USE_PARAMETER_STRUCT(FMetadataPS, FGlobalShader);
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Rows)
-		RENDER_TARGET_BINDING_SLOTS()
-	END_SHADER_PARAMETER_STRUCT()
-};
-IMPLEMENT_GLOBAL_SHADER(FMetadataPS, "/VRM4UShaders/Private/VrmShadowAtlas.usf", "CopyMetadataPS", SF_Pixel);
 
 static const FLightSceneInfo* SelectLight(const FScene& Scene, const FRequest& Request)
 {
@@ -369,17 +390,6 @@ static void DrawAtlas(FPostOpaqueRenderParameters& Parameters, const FRequest* R
 	WriteMetadata(Graph, Meta, Rows, ERenderTargetLoadAction::ELoad);
 }
 
-void WriteMetadata(FRDGBuilder& Graph, FRDGTextureRef Meta, TConstArrayView<FVector4f> Rows, ERenderTargetLoadAction LoadAction)
-{
-	check(Rows.Num() > 0 && Rows.Num() % Columns == 0 && Rows.Num() <= Columns * MaxTiles);
-	auto* P = Graph.AllocParameters<FMetadataPS::FParameters>();
-	P->Rows = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("VRM.ShadowRows"), sizeof(FVector4f), Rows.Num(), Rows.GetData(), Rows.Num() * sizeof(FVector4f)));
-	P->RenderTargets[0] = FRenderTargetBinding(Meta, LoadAction);
-	auto* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
-	TShaderMapRef<FMetadataPS> Shader(ShaderMap);
-	FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("VRM.ShadowProjectionData"), Shader, P,
-		FIntRect(0,0,Columns,Rows.Num() / Columns));
-}
 class FNativeVisibilityPS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FNativeVisibilityPS);

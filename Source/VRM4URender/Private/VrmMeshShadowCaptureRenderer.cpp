@@ -1,15 +1,13 @@
 // VRM4U Copyright (c) 2021-2026 Haruyoshi Yamamoto. This software is released under the MIT License.
 #include "VrmMeshShadowCaptureRenderer.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 #include "VrmShadowAtlas.h"
-#include "CachedGeometry.h"
-#include "CommonRenderResources.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalRenderResources.h"
-#include "GlobalShader.h"
-#include "PipelineStateCache.h"
 #include "InstanceCulling/InstanceCullingContext.h"
 #include "MaterialDomain.h"
+#include "Materials/Material.h"
 #include "MeshMaterialShader.h"
 #include "MeshPassProcessor.h"
 #include "MeshPassProcessor.inl"
@@ -21,53 +19,28 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RHITextureReference.h"
 #include "SceneInterface.h"
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+#include "SkeletalMeshSceneProxy.h"
+#else
 #include "SkeletalMeshDeformerHelpers.h"
+#endif
 #include "SkeletalRenderPublic.h"
 
 namespace VrmMeshShadowCapture
 {
-class FMeshShadowCaptureVS : public FGlobalShader
+// The default surface material provides the vertex factory bindings for the built-in pass.
+struct FBuiltInData
 {
-	DECLARE_GLOBAL_SHADER(FMeshShadowCaptureVS);
-	SHADER_USE_PARAMETER_STRUCT(FMeshShadowCaptureVS, FGlobalShader);
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-	}
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_SRV(Buffer<float>, Positions)
-		SHADER_PARAMETER_SRV(Buffer<float2>, TexCoords)
-		SHADER_PARAMETER(uint32, UVStride)
-		SHADER_PARAMETER(FMatrix44f, LocalToShadow)
-	END_SHADER_PARAMETER_STRUCT()
+	FShaderResourceViewRHIRef UVs;
+	uint32 UVStride;
+	FTextureRHIRef Mask;
 };
-
-class FMeshShadowCapturePS : public FGlobalShader
-{
-	DECLARE_GLOBAL_SHADER(FMeshShadowCapturePS);
-	SHADER_USE_PARAMETER_STRUCT(FMeshShadowCapturePS, FGlobalShader);
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-	}
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_TEXTURE(Texture2D, Opacity)
-		SHADER_PARAMETER_SAMPLER(SamplerState, OpacitySampler)
-		SHADER_PARAMETER(float, Threshold)
-	END_SHADER_PARAMETER_STRUCT()
-};
-
-IMPLEMENT_GLOBAL_SHADER(FMeshShadowCaptureVS, "/VRM4UShaders/Private/VrmMeshShadowCapture.usf", "MeshShadowCaptureVS", SF_Vertex);
-IMPLEMENT_GLOBAL_SHADER(FMeshShadowCapturePS, "/VRM4UShaders/Private/VrmMeshShadowCapture.usf", "MeshShadowCapturePS", SF_Pixel);
-
-BEGIN_SHADER_PARAMETER_STRUCT(FRasterParameters, )
-	RENDER_TARGET_BINDING_SLOTS()
-END_SHADER_PARAMETER_STRUCT()
 
 struct FMaterialElement : FMeshMaterialShaderElementData
 {
 	FMatrix44f Matrix;
 	float Threshold;
+	const FBuiltInData* BuiltIn;
 };
 
 class FVrmCasterShader : public FMeshMaterialShader
@@ -79,14 +52,23 @@ public:
 	{
 		Matrix.Bind(Init.ParameterMap, TEXT("TranslatedToShadow"));
 		Threshold.Bind(Init.ParameterMap, TEXT("TranslucentThreshold"));
+		UVs.Bind(Init.ParameterMap, TEXT("VrmUVs"));
+		UVStride.Bind(Init.ParameterMap, TEXT("VrmUVStride"));
+		Opacity.Bind(Init.ParameterMap, TEXT("VrmOpacity"));
+		OpacitySampler.Bind(Init.ParameterMap, TEXT("VrmOpacitySampler"));
 	}
 
 	static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P)
 	{
 		return IsPCPlatform(P.Platform) && IsFeatureLevelSupported(P.Platform, ERHIFeatureLevel::SM5)
 			&& P.MaterialParameters.MaterialDomain == MD_Surface
-			&& (P.MaterialParameters.bIsUsedWithSkeletalMesh || P.MaterialParameters.bIsUsedWithMeshDeformer || P.MaterialParameters.bIsSpecialEngineMaterial)
-			&& P.VertexFactoryType == FindVertexFactoryType(TEXT("FLocalVertexFactory"));
+			&& (P.MaterialParameters.bIsUsedWithSkeletalMesh || P.MaterialParameters.bIsSpecialEngineMaterial
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+				|| P.MaterialParameters.bIsUsedWithMeshDeformer
+#endif
+			)
+			&& (P.VertexFactoryType == FindVertexFactoryType(TEXT("FLocalVertexFactory"))
+				|| FCString::Strcmp(P.VertexFactoryType->GetShaderFilename(), TEXT("/Engine/Private/GpuSkinVertexFactory.ush")) == 0);
 	}
 
 	static void ModifyCompilationEnvironment(const FMaterialShaderPermutationParameters& P, FShaderCompilerEnvironment& Env)
@@ -102,11 +84,22 @@ public:
 		FMeshMaterialShader::GetShaderBindings(Scene, Level, Proxy, MaterialProxy, Material, Data, OutBindings);
 		if (Matrix.IsBound()) OutBindings.Add(Matrix, Data.Matrix);
 		if (Threshold.IsBound()) OutBindings.Add(Threshold, Data.Threshold);
+		if (const FBuiltInData* BuiltIn = Data.BuiltIn)
+		{
+			OutBindings.Add(UVs, BuiltIn->UVs.GetReference());
+			OutBindings.Add(UVStride, BuiltIn->UVStride);
+			OutBindings.Add(Opacity, BuiltIn->Mask ? BuiltIn->Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference());
+			OutBindings.Add(OpacitySampler, TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI());
+		}
 	}
 
 private:
 	LAYOUT_FIELD(FShaderParameter, Matrix);
 	LAYOUT_FIELD(FShaderParameter, Threshold);
+	LAYOUT_FIELD(FShaderResourceParameter, UVs);
+	LAYOUT_FIELD(FShaderParameter, UVStride);
+	LAYOUT_FIELD(FShaderResourceParameter, Opacity);
+	LAYOUT_FIELD(FShaderResourceParameter, OpacitySampler);
 };
 
 class FVrmCasterVS : public FVrmCasterShader
@@ -126,6 +119,31 @@ public:
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FVrmCasterVS, TEXT("/VRM4UShaders/Private/VrmMeshShadowCaptureMaterial.usf"), TEXT("MaterialShadowVS"), SF_Vertex);
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FVrmCasterPS, TEXT("/VRM4UShaders/Private/VrmMeshShadowCaptureMaterial.usf"), TEXT("MaterialShadowPS"), SF_Pixel);
 
+class FVrmBuiltInVS : public FVrmCasterShader
+{
+	DECLARE_SHADER_TYPE(FVrmBuiltInVS, MeshMaterial);
+public:
+	using FVrmCasterShader::FVrmCasterShader;
+	static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P)
+	{
+		return P.MaterialParameters.bIsSpecialEngineMaterial && FVrmCasterShader::ShouldCompilePermutation(P);
+	}
+};
+
+class FVrmBuiltInPS : public FVrmCasterShader
+{
+	DECLARE_SHADER_TYPE(FVrmBuiltInPS, MeshMaterial);
+public:
+	using FVrmCasterShader::FVrmCasterShader;
+	static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P)
+	{
+		return P.MaterialParameters.bIsSpecialEngineMaterial && FVrmCasterShader::ShouldCompilePermutation(P);
+	}
+};
+
+IMPLEMENT_MATERIAL_SHADER_TYPE(, FVrmBuiltInVS, TEXT("/VRM4UShaders/Private/VrmMeshShadowCapture.usf"), TEXT("MeshShadowCaptureVS"), SF_Vertex);
+IMPLEMENT_MATERIAL_SHADER_TYPE(, FVrmBuiltInPS, TEXT("/VRM4UShaders/Private/VrmMeshShadowCapture.usf"), TEXT("MeshShadowCapturePS"), SF_Pixel);
+
 class FMaterialProcessor final : public FMeshPassProcessor
 {
 public:
@@ -135,6 +153,16 @@ public:
 
 	virtual void AddMeshBatch(const FMeshBatch& Batch, uint64 Mask, const FPrimitiveSceneProxy* Proxy, int32 StaticId = -1) override
 	{
+		if (Batch.Elements[0].UserData)
+			Draw<FVrmBuiltInVS, FVrmBuiltInPS>(Batch, Mask, Proxy, StaticId);
+		else
+			Draw<FVrmCasterVS, FVrmCasterPS>(Batch, Mask, Proxy, StaticId);
+	}
+
+private:
+	template<class TVS, class TPS>
+	void Draw(const FMeshBatch& Batch, uint64 Mask, const FPrimitiveSceneProxy* Proxy, int32 StaticId)
+	{
 		const auto* Material = Batch.MaterialRenderProxy->GetMaterialNoFallback(FeatureLevel);
 		if (!Material || !Material->GetRenderingThreadShaderMap())
 		{
@@ -142,10 +170,10 @@ public:
 			return;
 		}
 		FMaterialShaderTypes Types;
-		Types.AddShaderType<FVrmCasterVS>();
-		Types.AddShaderType<FVrmCasterPS>();
+		Types.AddShaderType<TVS>();
+		Types.AddShaderType<TPS>();
 		FMaterialShaders Shaders;
-		TMeshProcessorShaders<FVrmCasterVS, FVrmCasterPS> Pair;
+		TMeshProcessorShaders<TVS, TPS> Pair;
 		if (!Material->TryGetShaders(Types, Batch.VertexFactory->GetType(), Shaders) ||
 			!Shaders.TryGetVertexShader(Pair.VertexShader) || !Shaders.TryGetPixelShader(Pair.PixelShader))
 		{
@@ -160,12 +188,12 @@ public:
 		FMaterialElement Element;
 		Element.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, Proxy, Batch, StaticId, false);
 		Element.Matrix = Matrix;
-		Element.Threshold = Threshold;
+		Element.BuiltIn = static_cast<const FBuiltInData*>(Batch.Elements[0].UserData);
+		Element.Threshold = Element.BuiltIn && !Element.BuiltIn->Mask ? 0.f : Threshold;
 		BuildMeshDrawCommands(Batch, Mask, Proxy, *Batch.MaterialRenderProxy, *Material, State, Pair,
 			FM_Solid, CM_None, FMeshDrawCommandSortKey::Default, EMeshPassFeatures::Default, Element);
 	}
 
-private:
 	FMatrix44f Matrix;
 	float Threshold;
 	TAtomic<bool>& Retry;
@@ -195,7 +223,10 @@ static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextur
 	Params->Scene = GetSceneUniformBufferRef(Graph, View);
 	Params->InstanceCulling = FInstanceCullingContext::CreateDummyInstanceCullingUniformBuffer(Graph);
 	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ClearOnLoad(Graph, Depth));
-	const FMatrix44f Matrix(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Request.Projector.GetLocation()) * RelativeToShadow);
+	// Built-in captures work in mesh space to preserve precision far from the main camera.
+	const FMatrix44f Matrix(Request.bMaterialPass
+		? FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Request.Projector.GetLocation()) * RelativeToShadow
+		: Proxy->GetLocalToWorld() * FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
 	const FIntRect Rect(FIntPoint::ZeroValue, Depth->Desc.Extent);
 	AddDrawDynamicMeshPass(Graph, RDG_EVENT_NAME("VRM.MeshShadowCapture.Material"), Params, View, Rect,
 		[&View, Proxy, Matrix, Threshold = Request.Threshold, Retry = Request.Retry, Batches = MoveTemp(Batches)](FDynamicPassMeshDrawListContext* Context)
@@ -205,16 +236,6 @@ static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextur
 			Processor.AddMeshBatch(Batch, ~0ull, Proxy);
 	}, true, true);
 }
-
-struct FDraw
-{
-	FMeshShadowCaptureVS::FParameters VS;
-	FMeshShadowCapturePS::FParameters PS;
-	FTextureRHIRef Mask;
-	uint32 First;
-	uint32 Triangles;
-	uint32 Vertices;
-};
 
 // Relative world -> UV, reversed linear depth, 1. No absolute translation in the float matrix.
 static FMatrix Projection(const FRequest& Request)
@@ -229,70 +250,47 @@ static FMatrix Projection(const FRequest& Request)
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
-static TAtomic<int32> GeometryFetchCount(0);
-int32 GetGeometryFetchCount() { return GeometryFetchCount.Load(); }
+static TAtomic<const TCHAR*> LastVertexFactoryName(TEXT("None"));
+const TCHAR* GetLastVertexFactoryName() { return LastVertexFactoryName.Load(); }
+static TAtomic<int32> ParentResolveCount(0);
+int32 GetParentResolveCount() { return ParentResolveCount.Load(); }
 #endif
 
 // Valid only while adding passes for one view family. Never cache across RDG builders.
-struct FParentGeometry
+struct FParentMesh
 {
 	FPrimitiveSceneProxy* Proxy = nullptr;
-	FSkeletalMeshObject* Object = nullptr;
-	FCachedGeometry Geometry;
+	const FSkeletalMeshObject* Object = nullptr;
+	int32 LOD = INDEX_NONE;
 
-	void Resolve(FRDGBuilder& Graph, FSceneInterface* Scene, FPrimitiveComponentId Parent)
+	void Resolve(FSceneInterface* Scene, FPrimitiveComponentId Parent)
 	{
 		const auto* Info = Scene->GetPrimitiveSceneInfo(Parent);
 		if (!Info || !Info->Proxy || Info->Proxy->IsNaniteMesh()) return;
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+		if (!Info->Proxy->IsSkinnedMesh()) return;
+		Object = static_cast<const FSkeletalMeshSceneProxy*>(Info->Proxy)->GetMeshObject();
+		if (!Object || Object->IsCPUSkinned()) return;
+#else
 		Object = FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject(Scene, Parent);
 		if (!Object) return;
-#if WITH_DEV_AUTOMATION_TESTS
-		++GeometryFetchCount;
 #endif
-		if (Object->GetCachedGeometry(Graph, Geometry))
-			Proxy = Info->Proxy;
+		if (!Object->HaveValidDynamicData()) return;
+#if WITH_DEV_AUTOMATION_TESTS
+		++ParentResolveCount;
+#endif
+		LOD = Object->GetLOD();
+		Proxy = Info->Proxy;
 	}
 };
 
-using FGeometryCache = TMap<FPrimitiveComponentId, FParentGeometry, TInlineSetAllocator<2>>;
-
-static void DrawBuiltIn(FRDGBuilder& Graph, FSceneInterface* Scene, FRDGTextureRef Depth,
-	const FIndexBuffer* Indices, TArray<FDraw>&& Draws)
-{
-	auto* Params = Graph.AllocParameters<FRasterParameters>();
-	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ClearOnLoad(Graph, Depth));
-	auto* ShaderMap = GetGlobalShaderMap(Scene->GetFeatureLevel());
-	TShaderMapRef<FMeshShadowCaptureVS> VS(ShaderMap);
-	TShaderMapRef<FMeshShadowCapturePS> PS(ShaderMap);
-	Graph.AddPass(RDG_EVENT_NAME("VRM.MeshShadowCapture (%d sections)", Draws.Num()), Params, ERDGPassFlags::Raster,
-		[VS, PS, Size = Depth->Desc.Extent, Buffer = Indices->IndexBufferRHI, Draws = MoveTemp(Draws)](FRHICommandList& Cmd)
-	{
-		Cmd.SetViewport(0, 0, 0, Size.X, Size.Y, 1);
-		FGraphicsPipelineStateInitializer State;
-		Cmd.ApplyCachedRenderTargets(State);
-		// MAX resolves the nearest caster directly in the R32f output, avoiding a second depth surface.
-		State.BlendState = TStaticBlendState<CW_RED, BO_Max, BF_One, BF_One>::GetRHI();
-		State.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
-		State.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		State.PrimitiveType = PT_TriangleList;
-		State.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
-		State.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
-		State.BoundShaderState.PixelShaderRHI = PS.GetPixelShader();
-		SetGraphicsPipelineState(Cmd, State, 0);
-		for (const FDraw& Draw : Draws)
-		{
-			SetShaderParameters(Cmd, VS, VS.GetVertexShader(), Draw.VS);
-			SetShaderParameters(Cmd, PS, PS.GetPixelShader(), Draw.PS);
-			Cmd.DrawIndexedPrimitive(Buffer, 0, 0, Draw.Vertices, Draw.First, Draw.Triangles, 1);
-		}
-	});
-}
+using FParentMeshes = TMap<FPrimitiveComponentId, FParentMesh, TInlineSetAllocator<2>>;
 
 static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request,
-	FRDGTextureRef Depth, const FMatrix& RelativeToShadow, const FParentGeometry& Parent)
+	FRDGTextureRef Depth, const FMatrix& RelativeToShadow, const FParentMesh& Parent)
 {
 	if (!Parent.Proxy) return false;
-	const int32 LOD = Parent.Geometry.LODIndex;
+	const int32 LOD = Parent.LOD;
 	const auto& Mesh = Parent.Object->GetSkeletalMeshRenderData();
 	const auto& Layout = *Request.Layout;
 	if (!Mesh.LODRenderData.IsValidIndex(LOD) || !Layout.Remap.IsValidIndex(LOD)) return false;
@@ -301,70 +299,55 @@ static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequ
 	if (!Indices || !Indices->IndexBufferRHI) return false;
 	const auto& Map = Layout.Remap[LOD];
 
-	auto ForEachSection = [&](auto&& AddSection)
+	const auto& VertexBuffer = Data.StaticVertexBuffers.StaticMeshVertexBuffer;
+	const auto* DefaultMaterial = Request.bMaterialPass ? nullptr : UMaterial::GetDefaultMaterial(MD_Surface)->GetRenderProxy();
+	if (!Request.bMaterialPass && (!VertexBuffer.GetTexCoordsSRV() || !VertexBuffer.GetNumTexCoords())) return false;
+
+	TArray<FMeshBatch> Batches;
+	for (int32 SectionIndex = 0; SectionIndex < Data.RenderSections.Num(); ++SectionIndex)
 	{
-		for (const FCachedGeometry::Section& Section : Parent.Geometry.Sections)
+		const auto& Source = Data.RenderSections[SectionIndex];
+		if (Source.bDisabled || !Source.NumTriangles || !Source.GetNumVertices()) continue;
+		const int32 Remapped = Map.IsValidIndex(SectionIndex) ? Map[SectionIndex] : INDEX_NONE;
+		const int32 Slot = Layout.BindingBySlot.IsValidIndex(Remapped) ? Remapped : int32(Source.MaterialIndex);
+		if (!Layout.BindingBySlot.IsValidIndex(Slot)) continue;
+		const int32 BindingIndex = Layout.BindingBySlot[Slot];
+		if (!Request.Bindings.IsValidIndex(BindingIndex)) continue;
+		const auto& Binding = Request.Bindings[BindingIndex];
+		const auto* Material = Request.bMaterialPass ? Binding.Material : DefaultMaterial;
+		if (!Material) continue;
+
+		// UE selects the passthrough factory for cached/deformed meshes, or inline GPU skinning.
+		const auto* VF = Parent.Object->GetSkinVertexFactory(&View, LOD, SectionIndex);
+		if (!VF || !VF->IsInitialized()) continue;
+#if WITH_DEV_AUTOMATION_TESTS
+		if (Batches.IsEmpty()) LastVertexFactoryName.Store(VF->GetType()->GetName());
+#endif
+		Material->UpdateUniformExpressionCacheIfNeeded(View.GetFeatureLevel());
+		auto& Batch = Batches.AddDefaulted_GetRef();
+		Batch.MaterialRenderProxy = Material;
+		Batch.VertexFactory = VF;
+		Batch.LODIndex = LOD;
+		Batch.MeshIdInPrimitive = SectionIndex;
+		Batch.ReverseCulling = Parent.Proxy->IsLocalToWorldDeterminantNegative();
+		auto& Element = Batch.Elements[0];
+		Element.IndexBuffer = Indices;
+		Element.FirstIndex = Source.BaseIndex;
+		Element.NumPrimitives = Source.NumTriangles;
+		Element.MinVertexIndex = Source.GetVertexBufferIndex();
+		Element.MaxVertexIndex = Element.MinVertexIndex + Source.GetNumVertices() - 1;
+		Element.PrimitiveUniformBuffer = Parent.Proxy->GetUniformBuffer();
+		if (!Request.bMaterialPass)
 		{
-			if (!Section.PositionBuffer || !Section.UVsBuffer || !Section.NumPrimitives ||
-				!Data.RenderSections.IsValidIndex(Section.SectionIndex)) continue;
-			const auto& Source = Data.RenderSections[Section.SectionIndex];
-			if (Source.bDisabled || !Source.NumTriangles) continue;
-			const int32 Remapped = Map.IsValidIndex(Section.SectionIndex) ? Map[Section.SectionIndex] : INDEX_NONE;
-			const int32 Slot = Layout.BindingBySlot.IsValidIndex(Remapped) ? Remapped : int32(Source.MaterialIndex);
-			if (!Layout.BindingBySlot.IsValidIndex(Slot)) continue;
-			const int32 Binding = Layout.BindingBySlot[Slot];
-			if (Binding != INDEX_NONE) AddSection(Section, Source, Request.Bindings[Binding]);
+			auto* BuiltIn = Graph.AllocObject<FBuiltInData>();
+			BuiltIn->UVs = VertexBuffer.GetTexCoordsSRV();
+			BuiltIn->UVStride = VertexBuffer.GetNumTexCoords();
+			if (Binding.Mask.IsValid()) BuiltIn->Mask = Binding.Mask->GetReferencedTexture();
+			Element.UserData = BuiltIn;
 		}
-	};
-
-	if (Request.bMaterialPass)
-	{
-		TArray<FMeshBatch> Batches;
-		ForEachSection([&](const auto& Section, const auto& Source, const FSlotBinding& Binding)
-		{
-			if (!Binding.Material) return;
-			const auto* VF = Parent.Object->GetSkinVertexFactory(&View, LOD, Section.SectionIndex);
-			if (!VF) return;
-			Binding.Material->UpdateUniformExpressionCacheIfNeeded(View.GetFeatureLevel());
-			auto& Batch = Batches.AddDefaulted_GetRef();
-			Batch.MaterialRenderProxy = Binding.Material;
-			Batch.VertexFactory = VF;
-			Batch.LODIndex = LOD;
-			Batch.MeshIdInPrimitive = Section.SectionIndex;
-			Batch.ReverseCulling = Parent.Proxy->IsLocalToWorldDeterminantNegative();
-			auto& Element = Batch.Elements[0];
-			Element.IndexBuffer = Indices;
-			Element.FirstIndex = Source.BaseIndex;
-			Element.NumPrimitives = Source.NumTriangles;
-			Element.MinVertexIndex = Source.GetVertexBufferIndex();
-			Element.MaxVertexIndex = Element.MinVertexIndex + Source.GetNumVertices() - 1;
-			Element.PrimitiveUniformBuffer = Parent.Proxy->GetUniformBuffer();
-		});
-		if (Batches.IsEmpty()) return false;
-		DrawMaterials(Graph, View, Depth, Parent.Proxy, Request, RelativeToShadow, MoveTemp(Batches));
-		return true;
 	}
-
-	const FMatrix44f LocalToShadow(Parent.Proxy->GetLocalToWorld() *
-		FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
-	TArray<FDraw> Draws;
-	ForEachSection([&](const auto& Section, const auto&, const FSlotBinding& Binding)
-	{
-		FDraw& Draw = Draws.AddDefaulted_GetRef();
-		Draw.VS.Positions = Section.PositionBuffer;
-		Draw.VS.TexCoords = Section.UVsBuffer;
-		Draw.VS.UVStride = Section.UVsChannelCount;
-		Draw.VS.LocalToShadow = LocalToShadow;
-		if (Binding.Mask.IsValid()) Draw.Mask = Binding.Mask->GetReferencedTexture();
-		Draw.PS.Opacity = Draw.Mask ? Draw.Mask.GetReference() : GWhiteTexture->TextureRHI.GetReference();
-		Draw.PS.OpacitySampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap>::GetRHI();
-		Draw.PS.Threshold = Draw.Mask ? Request.Threshold : 0.f;
-		Draw.First = Section.IndexBaseIndex;
-		Draw.Triangles = Section.NumPrimitives;
-		Draw.Vertices = Section.TotalVertexCount;
-	});
-	if (Draws.IsEmpty()) return false;
-	DrawBuiltIn(Graph, View.Family->Scene, Depth, Indices, MoveTemp(Draws));
+	if (Batches.IsEmpty()) return false;
+	DrawMaterials(Graph, View, Depth, Parent.Proxy, Request, RelativeToShadow, MoveTemp(Batches));
 	return true;
 }
 
@@ -386,7 +369,7 @@ static void WriteProjection(FRDGBuilder& Graph, FRDGTextureRef Depth, FRDGTextur
 	VrmShadowAtlas::WriteMetadata(Graph, Meta, Rows, ClearOnLoad(Graph, Meta));
 }
 
-static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request, FGeometryCache& Parents)
+static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request, FParentMeshes& Parents)
 {
 	if (!Request.Depth || !Request.Metadata || Request.Depth == Request.Metadata) return;
 	auto* Depth = RegisterExternalTexture(Graph, Request.Depth, TEXT("VRM.MeshShadowCaptureDepth"));
@@ -400,7 +383,7 @@ static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FReq
 		if (!Parent)
 		{
 			Parent = &Parents.Add(Request.Parent);
-			Parent->Resolve(Graph, View.Family->Scene, Request.Parent);
+			Parent->Resolve(View.Family->Scene, Request.Parent);
 		}
 		const FMatrix Matrix = Projection(Request);
 		bDrawn = DrawSections(Graph, View, Request, Depth, Matrix, *Parent);
@@ -425,7 +408,7 @@ static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FReq
 
 void Render(FRDGBuilder& Graph, const FSceneView& View, const TMap<uint32, FRequest>& Requests)
 {
-	FGeometryCache Parents;
+	FParentMeshes Parents;
 	for (const auto& Pair : Requests)
 		RenderCapture(Graph, View, Pair.Value, Parents);
 }

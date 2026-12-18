@@ -1,26 +1,33 @@
 // VRM4U mesh shadow capture. Position and UV streams belong to the parent mesh.
-#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
 
-Buffer<float> Positions;
-Buffer<float2> TexCoords;
-uint UVStride;
-float4x4 LocalToShadow;
-Texture2D Opacity;
-SamplerState OpacitySampler;
-float Threshold;
+Buffer<float2> VrmUVs;
+uint VrmUVStride;
+float4x4 TranslatedToShadow;
+Texture2D VrmOpacity;
+SamplerState VrmOpacitySampler;
+float TranslucentThreshold;
 
-void MeshShadowCaptureVS(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
+void MeshShadowCaptureVS(FVertexFactoryInput Input, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
 {
-	uint start = 3 * id;
-	float3 p = float3(Positions[start], Positions[start+1], Positions[start+2]);
-	float4 shadow = mul(float4(p, 1), LocalToShadow);
+	ResolvedView = ResolveView();
+	FVertexFactoryIntermediates Factory = GetVertexFactoryIntermediates(Input);
+	float3 p = VertexFactoryGetInstanceSpacePosition(Input, Factory);
+	float4 shadow = mul(float4(p, 1), TranslatedToShadow);
 	position = float4(shadow.xy * float2(2, -2) + float2(-1, 1), shadow.z, 1);
-	uv = TexCoords[id * UVStride];
+	// The default surface material need not use UV0. Fetch it independently of material interpolators.
+#if GPU_SKINNED_MESH_FACTORY
+	uv = VrmUVs[Input.VertexID * VrmUVStride];
+#else
+	uv = VrmUVs[Input.VertexId * VrmUVStride];
+#endif
 }
 
 float MeshShadowCapturePS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-	if (Threshold > 0)
-		clip(Opacity.Sample(OpacitySampler, uv).a - Threshold);
+	if (TranslucentThreshold > 0)
+		clip(VrmOpacity.Sample(VrmOpacitySampler, uv).a - TranslucentThreshold);
 	return position.z;
 }

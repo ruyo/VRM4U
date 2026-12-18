@@ -1,6 +1,6 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/EngineVersionComparison.h"
-#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 8, 0)
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 5, 0)
 #include "VrmMeshShadowCaptureComponent.h"
 #include "VrmMeshShadowCaptureRenderer.h"
 #include "VrmPoseableMeshComponent.h"
@@ -11,6 +11,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Tests/AutomationEditorCommon.h"
+#include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -110,6 +111,25 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 		TestTrue(TEXT("Projection origin follows parent"), FMath::IsNearlyEqual(double(Rows[7].G + Rows[8].G), Shadow->GetComponentLocation().Y, 0.001));
 		TestTrue(TEXT("Parent has depth coverage"), Coverage(Shadow) > 0);
 	}
+	AddInfo(FString::Printf(TEXT("Vertex factory: %s"), VrmMeshShadowCapture::GetLastVertexFactoryName()));
+	// Move the skeleton without moving the component or projector. A reference-pose draw would still cast.
+	auto* Poseable = CastChecked<UVrmPoseableMeshComponent>(B->GetAttachParent());
+	const FName Root = Poseable->GetBoneName(0);
+	Poseable->SetBoneLocationByName(Root, FVector(0, B->OrthoWidth * 2, 0), EBoneSpaces::ComponentSpace);
+	Poseable->RefreshBoneTransforms();
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+	// All captures in this synchronous test share a frame. Give the teleported pose a distinct skin cache revision.
+	Poseable->ClearMotionVector();
+#endif
+	B->CaptureShadow();
+	Capture();
+	TestEqual(TEXT("Moved bones leave the projection"), Coverage(B), 0);
+	TestEqual(TEXT("The moved pose was drawn"), Read(B->ShadowProjectionData)[0].R, 1.f);
+	Poseable->ResetBoneTransformByName(Root);
+	Poseable->RefreshBoneTransforms();
+	B->CaptureShadow();
+	Capture();
+	TestTrue(TEXT("Restored pose casts"), Coverage(B) > 0);
 	auto* OriginalParent = B->GetAttachParent();
 	const int32 DirectCoverage = Coverage(B);
 	TestTrue(TEXT("Nest poseable under skeletal mesh"), OriginalParent->AttachToComponent(A->GetAttachParent(), FAttachmentTransformRules::KeepWorldTransform));
@@ -134,24 +154,24 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	TestFalse(TEXT("Capture has no idle debug tick"), B->IsComponentTickEnabled());
 	B->bDrawFrustum = true;
 #endif
-	const int32 Fetches = VrmMeshShadowCapture::GetGeometryFetchCount();
+	const int32 Resolves = VrmMeshShadowCapture::GetParentResolveCount();
 	const int32 Layouts = VrmMeshShadowCapture::GetLayoutBuildCount();
 	B->PCFQuality = 4;
 	A->CaptureShadow();
 	B->CaptureShadow();
 	Capture();
-	TestEqual(TEXT("Two projectors fetch one parent geometry"), VrmMeshShadowCapture::GetGeometryFetchCount() - Fetches, 1);
+	TestEqual(TEXT("Two projectors resolve the parent once"), VrmMeshShadowCapture::GetParentResolveCount() - Resolves, 1);
 	TestEqual(TEXT("Unchanged slot layouts reused"), VrmMeshShadowCapture::GetLayoutBuildCount(), Layouts);
 	TestEqual(TEXT("First projector keeps its quality"), Read(A->ShadowProjectionData)[7].A, 2.f);
 	TestEqual(TEXT("Second projector keeps its quality"), Read(B->ShadowProjectionData)[7].A, 4.f);
-	TestTrue(TEXT("Shared geometry renders to both targets"), Coverage(A) > 0 && Coverage(B) > 0);
+	TestTrue(TEXT("Shared parent renders to both targets"), Coverage(A) > 0 && Coverage(B) > 0);
 
 #if ENABLE_DRAW_DEBUG
 	TestTrue(TEXT("Frustum preview enables tick"), B->IsComponentTickEnabled());
 	B->bDrawFrustum = false;
 #endif
 	Capture();
-	TestEqual(TEXT("A second view of this frame reuses both captures"), VrmMeshShadowCapture::GetGeometryFetchCount() - Fetches, 1);
+	TestEqual(TEXT("A second view of this frame reuses both captures"), VrmMeshShadowCapture::GetParentResolveCount() - Resolves, 1);
 #if ENABLE_DRAW_DEBUG
 	TestFalse(TEXT("Disabling preview releases tick"), B->IsComponentTickEnabled());
 #endif
@@ -222,7 +242,11 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 
 	// A real translucent surface should cast only when its opacity passes the local cutoff.
 	auto* Glass = NewObject<UMaterial>(GetTransientPackage());
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	Glass->bUsedWithSkeletalMesh = true;
+#else
 	Glass->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+#endif
 	Glass->SetShadingModel(MSM_Unlit);
 	Glass->BlendMode = BLEND_Translucent;
 	auto* Opacity = NewObject<UMaterialExpressionConstant>(Glass);
@@ -343,7 +367,12 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Sample);
 	Material->PostEditChange();
 	Material->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
-	if (!TestFalse(TEXT("Receiver compiled"), Material->IsCompilingOrHadCompileError(GMaxRHIShaderPlatform))) return false;
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+	const bool bCompileError = Material->IsCompilingOrHadCompileError(GMaxRHIFeatureLevel);
+#else
+	const bool bCompileError = Material->IsCompilingOrHadCompileError(GMaxRHIShaderPlatform);
+#endif
+	if (!TestFalse(TEXT("Receiver compiled"), bCompileError)) return false;
 	auto* Instance = UMaterialInstanceDynamic::Create(Material, View);
 	TestTrue(TEXT("Bind the two automatic targets"), A->ApplyToMaterial(Instance));
 	auto* Screen = World->SpawnActor<AStaticMeshActor>(FVector(-2000,0,0), FRotator::ZeroRotator);
@@ -450,8 +479,9 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	if (!TestEqual(TEXT("Far readback size"), FarPixels.Num(), NearPixels.Num())) return false;
 	const auto FarRows = Read(A->ShadowProjectionData);
 	if (!TestEqual(TEXT("Far projection size"), FarRows.Num(), 640)) return false;
-	TestTrue(TEXT("The far capture ran at the translated origin"),
-		FMath::IsNearlyEqual(double(FarRows[7].G) + double(FarRows[8].G), A->GetComponentLocation().Y, 0.001));
+	// Compare the residual at its own scale, preserving sub-float offsets under fast math.
+	const double ExpectedLow = A->GetComponentLocation().Y - double(FarRows[7].G);
+	TestEqual(TEXT("The far capture ran at the translated origin"), double(FarRows[8].G), ExpectedLow, 0.001);
 	int32 Drift = 0;
 	for (int32 I = 0; I < FarPixels.Num(); ++I)
 	{

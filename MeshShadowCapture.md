@@ -1,6 +1,6 @@
 # VrmMeshShadowCaptureComponent の使い方
 
-UE 5.8 の Windows / D3D12 / SM6 を対象とします。ライトや追加のメッシュ、SceneCapture2D は不要です。
+UE 5.5 以降の Windows / D3D12 / SM6 を対象とします。ライトや追加のメッシュ、SceneCapture2D は不要です。Vrm Scene Capture のシャドウアトラスは UE 5.8 以降が対象です。
 
 ## 前髪から顔に影を落とす
 
@@ -72,14 +72,15 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 - Capture Every Frame と Update When Not Rendered は通常描画・MRQ ともに常時オンです。親メッシュの描画履歴にかかわらず、毎フレーム最初の対応ビューの BasePass 前に更新します。親自身のアニメーションやスキニング更新は強制しません。
 - 同じフレーム内の複数ビューでは結果を共有します。対象メッシュが変わったときや Capture Shadow を呼んだときは同じフレーム内でも再取得します。影の出力を止めるには Enabled をオフにします。
 - Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。
-- GPU Skin Cache または Mesh Deformer の位置バッファが必要です。インラインスキニング、CPU スキニング、Nanite メッシュは対象外です。キャッシュが使えない場合、影を消して次の取得機会を待ちます。
-- 検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.` を実行します。
+- GPU Skin Cache、Mesh Deformer、インライン GPU スキニングに対応します。UE が親メッシュに選んだ描画経路を使います。Skin Cache なしで使う場合は、プロジェクトでインライン GPU スキニング用シェーダーのコンパイルを有効にしてください。CPU スキニングと Nanite メッシュは対象外です。
+- UE 5.5 の Skin Cache は同じフレーム内で変更したボーンの位置を次の描画に反映しないことがあります。Capture Shadow は親の Skin Cache を強制更新しません。
+- MeshShadow 単体の検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.MeshShadowCapture` を実行します。
 
 ### 複数のキャプチャと負荷
 
 前髪と後ろ髪など、同じメッシュの部位を別々に投影するときは、部位ごとにコンポーネントを配置できます。各コンポーネントで Material Slots と投影範囲を指定してください。
 
-- 同じ親メッシュに対する描画要求が同じ BasePass 前にそろうと、変形済み頂点の取得は1回です。描画と出力 RT は個別です。別の描画要求や次のフレームには頂点バッファを持ち越しません。
+- 同じ親メッシュに対する描画要求が同じ BasePass 前にそろうと、親の描画オブジェクトと LOD の取得は1回です。描画と出力 RT は個別です。インラインスキニングでは投影ごとに選択セクションのスキニング処理が発生します。
 - スロットの選択結果と LOD ごとの対応表を再利用します。アセット、スロット指定、選択に使う名前、LOD の対応表が変わると作り直します。現在のマテリアルとマスクテクスチャはキャプチャごとに取得します。
 - 黒をクリア色とする RT は描画開始時にクリアします。クリア色が違う RT や描画対象がない場合は、個別に黒でクリアします。
 - MeshShadow の受け側では平行投影の直交する3軸から深度勾配を計算します。既定の品質2では1回の GatherRed で4点を比較し、端ではテクスチャ外の点を除外します。品質3・4の Tent PCF はアトラスと共通です。
@@ -88,11 +89,19 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 ## 実装箇所
 
 - `Source/VRM4URender/Public/VrmMeshShadowCaptureComponent.h` と `Private/VrmMeshShadowCaptureComponent.cpp` がアタッチ親の解決、投影設定、出力の所有とビューごとの更新を担当します。
-- `Source/VRM4URender/Private/VrmMeshShadowCaptureRenderer.h` と `VrmMeshShadowCaptureRenderer.cpp` が現在の LOD の変形済み頂点を取得し、対象セクションを選びます。
+- `Source/VRM4URender/Private/VrmMeshShadowCaptureRenderer.h` と `VrmMeshShadowCaptureRenderer.cpp` が現在の LOD から対象セクションを選び、親の VertexFactory で影用に再描画します。
 - `Shaders/Private/VrmMeshShadowCapture.usf` が組み込み用、`VrmMeshShadowCaptureMaterial.usf` が親または指定マテリアル用です。
 - `Source/VRM4URender/Private/VrmShadowAtlas.h` と `VrmShadowAtlas.cpp` に投影情報の共通出力処理があります。ローカル影は投影種別 6、タイル数 1 です。
 - `Shaders/Private/VrmShadowAtlas.ush` が参照関数、`VrmShadowMask.usf` が画面空間のマスク計算です。
 - `Source/VRM4URender/Private/VrmMeshShadowCaptureTest.cpp` と `VrmShadowAtlasTest.cpp` が自動テストです。
+
+### UE 5.5 以降の互換処理
+
+UE 5.5～5.7 は `FSkeletalMeshSceneProxy::GetMeshObject`、5.8 以降は `FSkeletalMeshDeformerHelpers::GetSkeletalMeshObject` で親を取得します。全モードで `GetSkinVertexFactory` を使ってセクション単位の `FMeshBatch` を作ります。親が変形済みの頂点バッファを使っていれば UE が再利用し、インラインスキニングなら影用の頂点シェーダーでスキニングします。組み込み描画は UV0 を静的頂点バッファから取得します。
+
+描画データが未準備の場合は深度と投影情報をクリアし、次に描画できるビューで再試行します。通常は次のフレームです。再試行フラグが立った場合は同一フレーム内の別ビューでも更新します。
+
+互換処理では `Engine/Source/Runtime/Engine/` 以下の `Public/SkeletalMeshSceneProxy.h`、`Public/SkeletalRenderPublic.h`、`Private/SkeletalRenderGPUSkin.cpp`、`Private/SkeletalMeshDeformerHelpers.cpp`、`Public/SceneViewExtension.h`、`Public/MaterialShared.h`、`Public/Materials/Material.h` のほか、`Engine/Shaders/Private/GpuSkinVertexFactory.ush` と `LocalVertexFactory.ush` を参照しています。
 
 ### 参照した UE 5.8 ソース
 

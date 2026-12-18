@@ -1,4 +1,4 @@
-// Parent or override material evaluated on the cached, skinned vertex factory.
+// Parent or override material evaluated on the parent mesh vertex factory.
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Generated/Material.ush"
 #include "/Engine/Generated/VertexFactory.ush"
