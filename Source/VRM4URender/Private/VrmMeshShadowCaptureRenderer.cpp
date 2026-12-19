@@ -75,7 +75,7 @@ public:
 	{
 		FMeshMaterialShader::ModifyCompilationEnvironment(P, Env);
 		Env.SetDefine(TEXT("SCENE_TEXTURES_DISABLED"), 1);
-		Env.SetDefine(TEXT("VRM_SHADOW_LEGACY_LOCAL_POSITION"), UE_VERSION_OLDER_THAN(5, 5, 0) ? 1 : 0);
+		Env.SetDefine(TEXT("VRM_SHADOW_LEGACY_LOCAL_POSITION"), static_cast<int32>(UE_VERSION_OLDER_THAN(5, 5, 0)));
 	}
 
 	void GetShaderBindings(const FScene* Scene, ERHIFeatureLevel::Type Level, const FPrimitiveSceneProxy* Proxy,
