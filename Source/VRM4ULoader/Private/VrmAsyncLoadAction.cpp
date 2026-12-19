@@ -39,11 +39,8 @@ struct FVrmLocalAsyncAsset {
 	};
 
 static bool ConvTex(FVrmLocalAsyncAsset& localAsset, UVrmAssetListObject* vrmAssetList, const aiScene* mScenePtr, const FImportOptionData* option, const int TexCount, const int SubCount) {
-	if (vrmAssetList == nullptr || mScenePtr == nullptr) {
-		return true;
-	}
-	if ((int)mScenePtr->mNumTextures <= TexCount) {
-		return true;
+	if (!vrmAssetList || !mScenePtr || TexCount >= (int)mScenePtr->mNumTextures || !mScenePtr->mTextures[TexCount]) {
+		return false;
 	}
 
 	if (TexCount == 0 && SubCount==0) {
@@ -95,12 +92,18 @@ static bool ConvTex(FVrmLocalAsyncAsset& localAsset, UVrmAssetListObject* vrmAss
 
 				FString name = FString(TEXT("T_")) + baseName;
 				auto* pkg = GetTransientPackage();
-				UTexture2D* NewTexture2D = VRMLoaderUtil::CreateTextureFromImage(name, pkg, t.pcData, t.mWidth, false, localAsset.NormalBoolTable[i], bNormalGreenFlip&&(VRMConverter::IsImportMode() == false));
+				UTexture2D* NewTexture2D = VRMLoaderUtil::CreateTextureFromImage(name, pkg, t.pcData, t.mWidth, option->bMipmapGenerateMode, localAsset.NormalBoolTable[i], bNormalGreenFlip&&(VRMConverter::IsImportMode() == false));
+				if (!NewTexture2D) {
+					return false;
+				}
 				vrmAssetList->Textures[i] = NewTexture2D;
 			}
 
 			if (SubCount == 1) {
-				UTexture2D* NewTexture2D = vrmAssetList->Textures[i];
+				if (!vrmAssetList->Textures.IsValidIndex(TexCount) || !vrmAssetList->Textures[TexCount]) {
+					return false;
+				}
+				UTexture2D* NewTexture2D = vrmAssetList->Textures[TexCount];
 
 #if WITH_EDITOR
 				NewTexture2D->DeferCompression = false;
@@ -140,7 +143,7 @@ static bool ConvTex(FVrmLocalAsyncAsset& localAsset, UVrmAssetListObject* vrmAss
 			}
 		}
 	}
-	return false;
+	return true;
 }
 
 
@@ -185,10 +188,19 @@ void FVrmAsyncLoadAction::UpdateOperation(FLatentResponse& Response)
 	auto logTexFunc = [&](int TextureIndex) {
 		UE_LOG(LogVRM4ULoader, Log, TEXT("AsyncLoad frame=%04d(%02.2lf),  SequenceNo=%02d  TextureCount=%02d"), FrameCount, FPlatformTime::Seconds() - StartTime, SequenceCount, TextureIndex);
 	};
+	auto FailLoad = [&]() {
+		param.OutVrmAsset = nullptr;
+		localAsset.Reset();
+		Response.FinishAndTriggerIf(true, ExecutionFunction, OutputLink, CallbackTarget);
+	};
 
 	// async file load
 	if (SequenceCount == (int)ESequenceNo::Init) {
 		TRACE_CPUPROFILER_EVENT_SCOPE(TEXT("VRMLoad UpdateOperation init"))
+		if (!param.InVrmAsset || param.filepath.IsEmpty()) {
+			FailLoad();
+			return;
+		}
 		TexCount = 0;
 		SubCount = 0;
 		FrameCount = 0;
@@ -215,8 +227,15 @@ void FVrmAsyncLoadAction::UpdateOperation(FLatentResponse& Response)
 		if (t2->IsComplete()) {
 			logFunc();
 			++SequenceCount;
-
+			if (!param.pData || param.dataSize == 0) {
+				FailLoad();
+				return;
+			}
 			param.OutVrmAsset = Cast<UVrmAssetListObject>(StaticDuplicateObject(param.InVrmAsset, GetTransientPackage(), NAME_None));
+			if (!param.OutVrmAsset) {
+				FailLoad();
+				return;
+			}
 		}
 		return;
 	}
@@ -236,18 +255,15 @@ void FVrmAsyncLoadAction::UpdateOperation(FLatentResponse& Response)
 	if (SequenceCount == (int)ESequenceNo::TextureLoop) {
 		TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString::Printf(TEXT("VRMLoad UpdateOperation texture %d"), SubCount))
 		if (localAsset.ScenePtr == nullptr) {
-			Response.FinishAndTriggerIf(true, ExecutionFunction, OutputLink, CallbackTarget);
-			localAsset.Reset();
+			FailLoad();
 			return;
 		}
 
 		if (TexCount < (int)localAsset.ScenePtr->mNumTextures) {
-
-			if (SubCount == 0) {
-				ConvTex(localAsset, param.OutVrmAsset, localAsset.ScenePtr, &param.OptionForRuntimeLoad, TexCount, 0);
-			}
-			if (SubCount == 2) {
-				ConvTex(localAsset, param.OutVrmAsset, localAsset.ScenePtr, &param.OptionForRuntimeLoad, TexCount, 1);
+			if ((SubCount == 0 || SubCount == 2) &&
+				!ConvTex(localAsset, param.OutVrmAsset, localAsset.ScenePtr, &param.OptionForRuntimeLoad, TexCount, SubCount / 2)) {
+				FailLoad();
+				return;
 			}
 			++SubCount;
 
@@ -268,13 +284,11 @@ void FVrmAsyncLoadAction::UpdateOperation(FLatentResponse& Response)
 		TRACE_CPUPROFILER_EVENT_SCOPE(TEXT("VRMLoad UpdateOperation asset"))
 		logFunc();
 		++SequenceCount;
-		if (param.pData) {
-			VRMConverter::Options LoadOptions(VRMConverter::Options::Get());
-			LoadOptions.SetVrmOption(&param.OptionForRuntimeLoad);
-			VRMConverter::Options::Scope OptionsScope(LoadOptions);
-			ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(param.InVrmAsset, param.OutVrmAsset, param.filepath, param.pData, param.dataSize);
-		} else {
-			ULoaderBPFunctionLibrary::LoadVRMFile(param.InVrmAsset, param.OutVrmAsset, param.filepath, param.OptionForRuntimeLoad);
+		VRMConverter::Options LoadOptions(VRMConverter::Options::Get());
+		LoadOptions.SetVrmOption(&param.OptionForRuntimeLoad);
+		VRMConverter::Options::Scope OptionsScope(LoadOptions);
+		if (!ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(param.InVrmAsset, param.OutVrmAsset, param.filepath, param.pData, param.dataSize)) {
+			FailLoad();
 		}
 		return;
 	}

@@ -297,13 +297,7 @@ bool VRMConverter::Options::IsSkipNoMeshBone() const {
 }
 
 bool VRMConverter::Options::IsSkipMorphTarget() const {
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return false;
-
-	return ImportOption->bSkipMorphTarget || IsDebugNoMesh();
-#else
-	return false;
-#endif
+	return ImportOption && (ImportOption->bSkipMorphTarget || IsDebugNoMesh());
 }
 
 bool VRMConverter::Options::IsEnableMorphTargetNormal() const {
@@ -327,13 +321,7 @@ bool VRMConverter::Options::IsForceOriginalMorphTargetName() const {
 }
 
 bool VRMConverter::Options::IsRemoveBlendShapeGroupPrefix() const {
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return false;
-
-	return ImportOption->bRemoveBlendShapeGroupPrefix;
-#else
-	return false;
-#endif
+	return ImportOption && ImportOption->bRemoveBlendShapeGroupPrefix;
 }
 
 bool VRMConverter::Options::IsForceOriginalBoneName() const {
@@ -390,47 +378,19 @@ int VRMConverter::Options::GetBoneWeightInfluenceNum() const {
 }
 
 bool VRMConverter::Options::IsDebugIgnoreVRMValidation() const {
-	bool ret = false;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bIgnoreVRMValidation;
-#else
-	return ret;
-#endif
+	return ImportOption && ImportOption->bIgnoreVRMValidation;
 }
 
 bool VRMConverter::Options::IsDebugOneBone() const {
-	bool ret = false;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bDebugOneBone;
-#else
-	return ret;
-#endif
+	return ImportOption && ImportOption->bDebugOneBone;
 }
 
 bool VRMConverter::Options::IsDebugNoMesh() const {
-	bool ret = false;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bDebugNoMesh;
-#else
-	return ret;
-#endif
+	return ImportOption && ImportOption->bDebugNoMesh;
 }
 
 bool VRMConverter::Options::IsDebugNoMaterial() const {
-	bool ret = false;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bDebugNoMaterial;
-#else
-	return ret;
-#endif
+	return ImportOption && ImportOption->bDebugNoMaterial;
 }
 
 bool VRMConverter::Options::IsSimpleRootBone() const {
@@ -512,14 +472,7 @@ bool VRMConverter::Options::IsBC7Mode() const {
 }
 
 bool VRMConverter::Options::IsMipmapGenerateMode() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bMipmapGenerateMode;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bMipmapGenerateMode;
 }
 
 bool VRMConverter::Options::IsGenerateOutlineMaterial() const {
@@ -541,9 +494,7 @@ bool VRMConverter::Options::IsMergePrimitive() const {
 }
 
 bool VRMConverter::Options::IsOptimizeVertex() const {
-	return false;
-	//if (ImportOption == nullptr) return true;
-	//return ImportOption->bOptimizeVertex;
+	return ImportOption && ImportOption->bOptimizeVertex;
 }
 
 bool VRMConverter::Options::IsRemoveDegenerateTriangles() const {
@@ -572,56 +523,22 @@ bool VRMConverter::Options::IsVRM10Model() const {
 	return bVRM10;
 }
 bool VRMConverter::Options::IsRemoveRootBoneRotation() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bRemoveRootBoneRotation;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bRemoveRootBoneRotation;
 }
 bool VRMConverter::Options::IsRemoveRootBonePosition() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bRemoveRootBonePosition;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bRemoveRootBonePosition;
 }
 
 bool VRMConverter::Options::IsVRM10RemoveLocalRotation() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bVrm10RemoveLocalRotation;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bVrm10RemoveLocalRotation;
 }
 
 bool VRMConverter::Options::IsVRM10BindToRestPose() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-	return ImportOption->bVrm10UseBindToRestPose;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bVrm10UseBindToRestPose;
 }
 
 bool VRMConverter::Options::IsVRM10Bindpose() const {
-	bool ret = true;
-#if WITH_EDITOR
-	if (ImportOption == nullptr) return ret;
-
-	return ImportOption->bVrm10Bindpose;
-#else
-	return ret;
-#endif
+	return !ImportOption || ImportOption->bVrm10Bindpose;
 }
 
 bool VRMConverter::Options::IsVRMModel() const {

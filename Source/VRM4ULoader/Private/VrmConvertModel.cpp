@@ -242,57 +242,18 @@ static void FindMeshInfo(const aiScene* scene, aiNode* node, FReturnedData& resu
 
 		auto &useFlag = mi.vertexUseFlag;
 		if (VRMConverter::Options::Get().IsOptimizeVertex()) {
-			// no morphtarget
-			// optimize vertex
-
-			// use flag
-			useFlag.AddZeroed(mesh->mNumVertices);
-			for (uint32_t f = 0; f < mesh->mNumFaces; ++f) {
-				auto &face = mesh->mFaces[f];
-				for (uint32_t d = 0; d < face.mNumIndices; ++d) {
-					auto &ind = face.mIndices[d];
-					useFlag[ind] = true;
-				}
-			}
-
-			bool hasSkipVertex = false;
-			// optimize table
-			TArray<uint32_t> useTable;
-			useTable.AddZeroed(useFlag.Num());
-			{
-				int c = 0;
-				for (int t = 0; t < useFlag.Num(); ++t) {
-					useTable[t] = t - c;
-					if (useFlag[t] == false) {
-						++c;
-						hasSkipVertex = true;
+			// Keep Assimp indices intact for morphs and the VRM 1.0 bind-pose conversion.
+			useFlag.Init(false, mesh->mNumVertices);
+			for (uint32 f = 0; f < mesh->mNumFaces; ++f) {
+				const auto& Face = mesh->mFaces[f];
+				for (uint32 d = 0; d < Face.mNumIndices; ++d) {
+					if (useFlag.IsValidIndex(Face.mIndices[d])) {
+						useFlag[Face.mIndices[d]] = true;
 					}
 				}
 			}
-
-			if (hasSkipVertex) {
-				// replace face index
-				for (uint32_t f = 0; f < mesh->mNumFaces; ++f) {
-					auto& face = mesh->mFaces[f];
-					for (uint32_t d = 0; d < face.mNumIndices; ++d) {
-						auto& ind = face.mIndices[d];
-						face.mIndices[d] = useTable[face.mIndices[d]];
-					}
-				}
-
-				// replace weight index
-				for (uint32_t b = 0; b < mesh->mNumBones; ++b) {
-					auto& bone = mesh->mBones[b];
-					for (uint32_t w = 0; w < bone->mNumWeights; ++w) {
-						auto& weight = bone->mWeights[w];
-
-						uint32_t ind = weight.mVertexId;
-						weight.mVertexId = useTable[ind];
-						if (useFlag[ind] == 0) {
-							weight.mWeight = 0.f;
-						}
-					}
-				}
+			if (!useFlag.Contains(false)) {
+				useFlag.Empty();
 			}
 		}
 
@@ -641,6 +602,11 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 								aiData->mMeshes[meshNo]->mFaces[faceNo].mIndices[indexNo + 1],
 								aiData->mMeshes[meshNo]->mFaces[faceNo].mIndices[indexNo + 2],
 							};
+							if (tmpIndex[0] >= aiData->mMeshes[meshNo]->mNumVertices ||
+								tmpIndex[1] >= aiData->mMeshes[meshNo]->mNumVertices ||
+								tmpIndex[2] >= aiData->mMeshes[meshNo]->mNumVertices) {
+								return false;
+							}
 							aiVector3D v[] = {
 								aiData->mMeshes[meshNo]->mVertices[tmpIndex[0]],
 								aiData->mMeshes[meshNo]->mVertices[tmpIndex[1]],
@@ -693,7 +659,12 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 						}
 					}
 
-					result.meshInfo[meshNo].Triangles.Push(aiData->mMeshes[meshNo]->mFaces[faceNo].mIndices[indexNo]);
+					auto& MeshInfo = result.meshInfo[meshNo];
+					const uint32 Index = aiData->mMeshes[meshNo]->mFaces[faceNo].mIndices[indexNo];
+					if (Index >= aiData->mMeshes[meshNo]->mNumVertices) {
+						return false;
+					}
+					MeshInfo.Triangles.Push(MeshInfo.vertexIndexOptTable.Num() ? MeshInfo.vertexIndexOptTable[Index] : Index);
 
 				}
 			}
@@ -1039,10 +1010,16 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 						}
 						auto* mesh = scene->mMeshes[meshNo];
 
-						for (int vertexNo = 0; vertexNo < info[meshNo].Vertices.Num(); ++vertexNo) {
-							FVector v_orig = info[meshNo].Vertices[vertexNo];
-							//v_orig.Set(mesh->mVertices[vertexNo].x, mesh->mVertices[vertexNo].y, mesh->mVertices[vertexNo].z);
-							v_orig.Set(mesh->mVertices[vertexNo].x, -mesh->mVertices[vertexNo].z, mesh->mVertices[vertexNo].y);
+						const auto& MeshInfo = info[meshNo];
+						for (uint32 vertexNo = 0; vertexNo < mesh->mNumVertices; ++vertexNo) {
+							if (MeshInfo.vertexUseFlag.Num() && !MeshInfo.vertexUseFlag[vertexNo]) {
+								continue;
+							}
+							const uint32 DestIndex = MeshInfo.vertexIndexOptTable.Num() ? MeshInfo.vertexIndexOptTable[vertexNo] : vertexNo;
+							if (!MeshInfo.Vertices.IsValidIndex(DestIndex)) {
+								continue;
+							}
+							const FVector v_orig(mesh->mVertices[vertexNo].x, -mesh->mVertices[vertexNo].z, mesh->mVertices[vertexNo].y);
 							FVector v(0, 0, 0);
 
 							if (weightTable.Find(vertexOffset + vertexNo) == nullptr) {
@@ -1070,7 +1047,7 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 								}
 							}
 							v.Set(v.X, v.Z, -v.Y);
-							info[meshNo].Vertices[vertexNo] = v / 100.f;
+							info[meshNo].Vertices[DestIndex] = v / 100.f;
 						}
 						vertexOffset += mesh->mNumVertices;
 					}
@@ -1302,7 +1279,15 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 					boneAll.Add(o);
 				}
 				*/
-				//aiData->mRootNode->mMeshes
+				auto GetSkinVertexIndex = [&mInfo](uint32 SourceIndex) -> int32 {
+					if (mInfo.vertexUseFlag.Num()) {
+						if (!mInfo.vertexUseFlag.IsValidIndex(SourceIndex) || !mInfo.vertexUseFlag[SourceIndex]) {
+							return INDEX_NONE;
+						}
+						return mInfo.vertexIndexOptTable[SourceIndex];
+					}
+					return mInfo.Vertices.IsValidIndex(SourceIndex) ? int32(SourceIndex) : INDEX_NONE;
+				};
 				for (uint32 boneIndex = 0; boneIndex < aiM->mNumBones; ++boneIndex) {
 					auto& aiB = aiM->mBones[boneIndex];
 
@@ -1314,14 +1299,12 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 					for (uint32 weightIndex = 0; weightIndex < aiB->mNumWeights; ++weightIndex) {
 						auto& aiW = aiB->mWeights[weightIndex];
 
-						if (aiW.mWeight == 0.f) {
+						const int32 VertexIndex = GetSkinVertexIndex(aiW.mVertexId);
+						if (aiW.mWeight == 0.f || VertexIndex == INDEX_NONE || !Weight.IsValidIndex(VertexIndex + currentVertex)) {
 							continue;
 						}
+						auto& s = Weight[VertexIndex + currentVertex];
 						for (int jj = 0; jj < MAX_TOTAL_INFLUENCES; ++jj) {
-							if (Weight.IsValidIndex(aiW.mVertexId + currentVertex) == false) {
-								continue;
-							}
-							auto& s = Weight[aiW.mVertexId + currentVertex];
 							if (s.InfluenceWeights[jj] > 0) {
 								continue;
 							}
@@ -1350,14 +1333,12 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 					for (uint32 weightIndex = 0; weightIndex < aiB->mNumWeights; ++weightIndex) {
 						auto &aiW = aiB->mWeights[weightIndex];
 
-						if (aiW.mWeight == 0.f) {
+						const int32 VertexIndex = GetSkinVertexIndex(aiW.mVertexId);
+						if (aiW.mWeight == 0.f || VertexIndex == INDEX_NONE || !Weight.IsValidIndex(VertexIndex + currentVertex)) {
 							continue;
 						}
+						auto& s = Weight[VertexIndex + currentVertex];
 						for (int jj = 0; jj < MAX_TOTAL_INFLUENCES; ++jj) {
-							if (Weight.IsValidIndex(aiW.mVertexId + currentVertex) == false) {
-								continue;
-							}
-							auto &s = Weight[aiW.mVertexId + currentVertex];
 							if (s.InfluenceWeights[jj] > 0) {
 								continue;
 							}
@@ -1385,8 +1366,8 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 							//s.InfluenceWeights[jj] = (VRM4U_BONE_INFLUENCT_TYPE)FMath::TruncToInt(ww * 255.f + (0.5f - KINDA_SMALL_NUMBER));
 							s.InfluenceWeights[jj] = (VRM4U_BONE_INFLUENCE_TYPE)FMath::TruncToInt(ww * VRM4U_MaxBoneWeightFloat);
 
-							meshWeight[aiW.mVertexId].InfluenceBones[jj] = s.InfluenceBones[jj];
-							meshWeight[aiW.mVertexId].InfluenceWeights[jj] = s.InfluenceWeights[jj];
+							meshWeight[VertexIndex].InfluenceBones[jj] = s.InfluenceBones[jj];
+							meshWeight[VertexIndex].InfluenceWeights[jj] = s.InfluenceWeights[jj];
 
 							if (Options::Get().IsMobileBone()){
 								auto p = boneAll.FindByPredicate([&](BoneMapOpt &o) {return o.boneIndex == b; });
@@ -2807,9 +2788,12 @@ bool VRMConverter::ConvertModel(UVrmAssetListObject *vrmAssetList) {
 		UObject* u = r.TryLoad();
 
 		if (u) {
-			FString name = FString(TEXT("ABP_Post_")) + vrmAssetList->BaseFileName;
-
-			auto b = Cast<UAnimBlueprint>(VRM4U_StaticDuplicateObject(u, vrmAssetList->Package, *name, EObjectFlags::RF_Public | EObjectFlags::RF_Standalone));
+			FName PostProcessName(*(FString(TEXT("ABP_Post_")) + vrmAssetList->BaseFileName));
+			if (vrmAssetList->Package == GetTransientPackage()) {
+				// Repeated runtime loads must not reinstance a previous model's Blueprint.
+				PostProcessName = MakeUniqueObjectName(GetTransientPackage(), u->GetClass(), PostProcessName);
+			}
+			auto b = Cast<UAnimBlueprint>(VRM4U_StaticDuplicateObject(u, vrmAssetList->Package, PostProcessName, EObjectFlags::RF_Public | EObjectFlags::RF_Standalone));
 			if (b) {
 				b->MarkPackageDirty();
 				b->TargetSkeleton = k;

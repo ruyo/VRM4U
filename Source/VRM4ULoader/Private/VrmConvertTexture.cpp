@@ -1,6 +1,7 @@
 // VRM4U Copyright (c) 2021-2026 Haruyoshi Yamamoto. This software is released under the MIT License.
 
 #include "VrmConvertTexture.h"
+#include "VRM4ULoaderLog.h"
 #include "VrmConvert.h"
 #include "VrmUtil.h"
 
@@ -214,7 +215,7 @@ namespace {
 			if (VRMLoaderUtil::LoadImageFromMemory(a->pcData, a->mWidth, img) == false) {
 				return;
 			}
-			if (img.RawData.GetData() == nullptr) {
+			if (img.RawData.Num() != sData.Num()) {
 				return;
 			}
 			FMemory::Memcpy(sData.GetData(), img.RawData.GetData(), img.RawData.Num());
@@ -226,7 +227,9 @@ namespace {
 			pkg = VRM4U_CreatePackage(vrmAssetList->Package, *baseName);
 		}
 		UTexture2D* NewTexture2D = VRMLoaderUtil::CreateTexture(W, H, baseName, pkg);
-
+		if (!NewTexture2D) {
+			return;
+		}
 		// scale texture
 		{
 			ParallelFor(dH, [&](int32 y){
@@ -460,7 +463,7 @@ namespace {
 			// default texture
 			{
 				auto n = TextureTypeToIndex[aiTextureType_DIFFUSE];
-				if (n >= 0) {
+				if (vrmAssetList->Textures.IsValidIndex(n)) {
 					LocalTextureSet(dm, TEXT("mtoon_tex_MainTex"), vrmAssetList->Textures[n]);
 					LocalTextureSet(dm, TEXT("gltf_tex_diffuse"), vrmAssetList->Textures[n]);
 					LocalTextureSet(dm, TEXT("mtoon_tex_Shade"), vrmAssetList->Textures[n]);
@@ -491,7 +494,7 @@ namespace {
 			// gltf default texture
 			{
 				auto n = TextureTypeToIndex[aiTextureType_NORMALS];
-				if (0 <= n && n < vrmAssetList->Textures.Num()) {
+				if (vrmAssetList->Textures.IsValidIndex(n) && vrmAssetList->Textures[n]) {
 					vrmAssetList->Textures[n]->SRGB = false;
 					vrmAssetList->Textures[n]->CompressionSettings = TC_Normalmap;
 					vrmAssetList->Textures[n]->UpdateResource();
@@ -694,9 +697,10 @@ bool VRMConverter::ConvertTextureAndMaterial(UVrmAssetListObject *vrmAssetList) 
 			// Note: PNG format.  Other formats are supported
 
 			for (uint32_t i = 0; i < aiData->mNumTextures; ++i) {
+				if (!aiData->mTextures[i]) {
+					return false;
+				}
 				auto& t = *aiData->mTextures[i];
-				int Width = t.mWidth;
-				int Height = t.mHeight;
 
 				FString baseName = VRMConverter::NormalizeFileName(t.mFilename.C_Str());
 				if (baseName.Len() == 0) {
@@ -713,6 +717,10 @@ bool VRMConverter::ConvertTextureAndMaterial(UVrmAssetListObject *vrmAssetList) 
 					pkg = VRM4U_CreatePackage(vrmAssetList->Package, *name);
 				}
 				UTexture2D* NewTexture2D = VRMLoaderUtil::CreateTextureFromImage(name, pkg, t.pcData, t.mWidth, bGenerateMips, NormalBoolTable[i], bNormalGreenFlip&&(VRMConverter::IsImportMode()==false));
+				if (!NewTexture2D) {
+					UE_LOG(LogVRM4ULoader, Warning, TEXT("Failed to decode embedded texture %u"), i);
+					return false;
+				}
 #if WITH_EDITOR
 				NewTexture2D->DeferCompression = false;
 #endif
@@ -751,7 +759,7 @@ bool VRMConverter::ConvertTextureAndMaterial(UVrmAssetListObject *vrmAssetList) 
 #endif
 
 				if (NormalBoolTable[i]) {
-					// UE5.5‚ÅƒNƒ‰ƒbƒVƒ…‚·‚é‚Ì‚Å updateŒã‚ÉÄ“xXV
+					// UE5.5ï¿½ÅƒNï¿½ï¿½ï¿½bï¿½Vï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ì‚ï¿½ updateï¿½ï¿½ÉÄ“xï¿½Xï¿½V
 					NewTexture2D->CompressionSettings = TC_Normalmap;
 					NewTexture2D->UpdateResource();
 #if WITH_EDITOR
@@ -805,7 +813,9 @@ bool VRMConverter::ConvertTextureAndMaterial(UVrmAssetListObject *vrmAssetList) 
 					pkg = VRM4U_CreatePackage(vrmAssetList->Package, *baseName);
 				}
 				UTexture2D* NewTexture2D = VRMLoaderUtil::CreateTextureFromImage(baseName, pkg, RawFileData.GetData(), RawFileData.Num(), bGenerateMips);
-
+				if (!NewTexture2D) {
+					return false;
+				}
 				texArray.Push(NewTexture2D);
 			}
 		}

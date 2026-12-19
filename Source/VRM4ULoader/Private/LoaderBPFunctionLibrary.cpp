@@ -257,7 +257,8 @@ static bool RenewPkgAndSaveObject(UObject *u, bool bSave) {
 
 static UTexture2D* LocalGetTexture(const aiScene* mScenePtr, int texIndex) {
 
-	if (texIndex < 0 || texIndex >= (int)mScenePtr->mNumTextures) {
+	if (!mScenePtr || texIndex < 0 || texIndex >= (int)mScenePtr->mNumTextures ||
+		!mScenePtr->mTextures[texIndex] || !mScenePtr->mTextures[texIndex]->pcData) {
 		return nullptr;
 	}
 
@@ -273,8 +274,8 @@ static UTexture2D* LocalGetTexture(const aiScene* mScenePtr, int texIndex) {
 	const TArray<uint8>* pRawData = nullptr;
 
 	if (Height == 0) {
-		if (ImageWrapper->SetCompressed(t.pcData, t.mWidth)) {
-
+		if (!ImageWrapper.IsValid() || !ImageWrapper->SetCompressed(t.pcData, t.mWidth)) {
+			return nullptr;
 		}
 		Width = ImageWrapper->GetWidth();
 		Height = ImageWrapper->GetHeight();
@@ -283,13 +284,17 @@ static UTexture2D* LocalGetTexture(const aiScene* mScenePtr, int texIndex) {
 			return nullptr;
 		}
 
-		ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData);
+		if (!ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData) || RawData.Num() != int64(Width) * Height * 4) {
+			return nullptr;
+		}
 		pRawData = &RawData;
 	}
 	FString baseName;
 
 	auto *NewTexture2D = VRMLoaderUtil::CreateTexture(Width, Height, FString(TEXT("T_")) + baseName, GetTransientPackage());
-	//UTexture2D* NewTexture2D = _CreateTransient(Width, Height, PF_B8G8R8A8, t.mFilename.C_Str());
+	if (!NewTexture2D) {
+		return nullptr;
+	}
 
 	// Fill in the base mip for the texture we created
 	uint8* MipData = (uint8*)GetPlatformData(NewTexture2D)->Mips[0].BulkData.Lock(LOCK_READ_WRITE);
@@ -329,7 +334,8 @@ static UTexture2D* LocalGetTexture(const aiScene* mScenePtr, int texIndex) {
 	//} else {
 	NewTexture2D->MipGenSettings = TMGS_NoMipmaps;
 	//}
-	NewTexture2D->Source.Init(Width, Height, 1, 1, ETextureSourceFormat::TSF_BGRA8, pRawData->GetData());
+	const uint8* Pixels = pRawData ? pRawData->GetData() : reinterpret_cast<const uint8*>(t.pcData);
+	NewTexture2D->Source.Init(Width, Height, 1, 1, ETextureSourceFormat::TSF_BGRA8, Pixels);
 	//NewTexture2D->Source.Compress();
 #endif
 
@@ -514,7 +520,8 @@ bool ULoaderBPFunctionLibrary::IsValidVRM4UFile(FString filepath) {
 }
 
 void ULoaderBPFunctionLibrary::GetVRMMeta(FString filepath, UVrmLicenseObject*& a, UVrm1LicenseObject*& b) {
-
+	a = nullptr;
+	b = nullptr;
 	UE_LOG(LogVRM4ULoader, Log, TEXT("GetVRMMeta:OrigFileName=%s"), *filepath);
 
 	std::string file;
@@ -533,7 +540,8 @@ void ULoaderBPFunctionLibrary::GetVRMMeta(FString filepath, UVrmLicenseObject*& 
 	VRMConverter vc;
 	{
 		TArray<uint8> Res;
-		if (FFileHelper::LoadFileToArray(Res, *filepath)) {
+		if (!FFileHelper::LoadFileToArray(Res, *filepath) || Res.Num() == 0) {
+			return;
 		}
 		UE_LOG(LogVRM4ULoader, Log, TEXT("GetVRMMeta: filesize=%d"), Res.Num());
 
@@ -639,7 +647,9 @@ void ULoaderBPFunctionLibrary::LoadVRMFileAsync(const UObject* WorldContextObjec
 
 bool ULoaderBPFunctionLibrary::LoadVRMFileLocal(const UVrmAssetListObject* InVrmAsset, UVrmAssetListObject*& OutVrmAsset, const FString filepath) {
 	TArray<uint8> Res;
-	if (FFileHelper::LoadFileToArray(Res, *filepath)) {
+	OutVrmAsset = nullptr;
+	if (!InVrmAsset || filepath.IsEmpty() || !FFileHelper::LoadFileToArray(Res, *filepath) || Res.Num() == 0) {
+		return false;
 	}
 
 	return LoadVRMFileFromMemory(InVrmAsset, OutVrmAsset, filepath, Res.GetData(), Res.Num());
@@ -654,8 +664,8 @@ bool ULoaderBPFunctionLibrary::LoadVRMFileFromMemoryDefaultOption(UVrmAssetListO
 	if (c == nullptr) {
 		FSoftObjectPath r(TEXT("/VRM4U/VrmAssetListObjectBP.VrmAssetListObjectBP"));
 		UObject* u = r.TryLoad();
-		if (u) {
-			c = (UClass*)(Cast<UBlueprint>(u)->GeneratedClass);
+		if (UBlueprint* Blueprint = Cast<UBlueprint>(u)) {
+			c = static_cast<UClass*>(Blueprint->GeneratedClass);
 		}
 	}
 
@@ -677,19 +687,14 @@ bool ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(const UVrmAssetListObject *
 	VRMConverter::Options::Scope OptionsScope(LoadOptions);
 
 	OutVrmAsset = nullptr;
-	RenderControl _dummy_control;
-
-	if (InVrmAsset == nullptr) {
+	if (!InVrmAsset || !pFileDataData || dataSize == 0) {
 		return false;
 	}
+	RenderControl _dummy_control;
 
 	Assimp::Importer mImporter;
 	mImporter.SetPropertyBool(AI_CONFIG_IMPORT_REMOVE_EMPTY_BONES, false);
 	const aiScene* mScenePtr = nullptr; // delete by Assimp::Importer::~Importer
-
-	if (filepath.IsEmpty())
-	{
-	}
 
 	double StartTime = FPlatformTime::Seconds();
 	auto LogAndUpdate = [&](FString logname) {
@@ -749,20 +754,17 @@ bool ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(const UVrmAssetListObject *
 			s_vrm_package = GetTransientPackage();
 		}
 	}
-	UVrmAssetListObject *out = OutVrmAsset;
-	if (OutVrmAsset == nullptr) {
-		if (s_vrm_package == GetTransientPackage()) {
-			out = Cast<UVrmAssetListObject>(StaticDuplicateObject(InVrmAsset, s_vrm_package, NAME_None));
-		} else {
-			if (InVrmAsset->ReimportBase) {
-				out = InVrmAsset->ReimportBase;
-			}
-			else {
-				out = VRM4U_NewObject<UVrmAssetListObject>(s_vrm_package, *(FString(TEXT("VA_")) + VRMConverter::NormalizeFileName(baseFileName) + FString(TEXT("_VrmAssetList"))), EObjectFlags::RF_Public | EObjectFlags::RF_Standalone);
-			}
+	UVrmAssetListObject* out = nullptr;
+	if (s_vrm_package == GetTransientPackage()) {
+		out = Cast<UVrmAssetListObject>(StaticDuplicateObject(InVrmAsset, s_vrm_package, NAME_None));
+	} else {
+		out = InVrmAsset->ReimportBase;
+		if (!out) {
+			out = VRM4U_NewObject<UVrmAssetListObject>(s_vrm_package, *(FString(TEXT("VA_")) + VRMConverter::NormalizeFileName(baseFileName) + FString(TEXT("_VrmAssetList"))), EObjectFlags::RF_Public | EObjectFlags::RF_Standalone);
+		}
+		if (out) {
 			InVrmAsset->CopyMember(out);
 		}
-		OutVrmAsset = out;
 	}
 	if (out == nullptr) {
 		UE_LOG(LogVRM4ULoader, Warning, TEXT("VRM4U: no UVrmAssetListObject.\n"));
@@ -782,24 +784,40 @@ bool ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(const UVrmAssetListObject *
 	out->Package = s_vrm_package;
 
 	{
-		bool ret = true;
+		// Keep the result referenced during conversion, but never publish a partial load on failure.
+		OutVrmAsset = out;
+		auto FailLoad = [&]() {
+			OutVrmAsset = nullptr;
+			out->MeshReturnedData = nullptr;
+			if (out->Package != GetTransientPackage() && !InVrmAsset->ReimportBase) {
+				RemoveAssetList(out);
+			}
+			return false;
+		};
+
 		VRMConverter vc;
 		vc.Init(pFileDataData, dataSize, mScenePtr);
-		vc.ConvertVrmFirst(out, pFileDataData, dataSize);
+		if (!vc.ConvertVrmFirst(out, pFileDataData, dataSize)) {
+			return FailLoad();
+		}
 
 		LogAndUpdate(TEXT("Begin convert"));
-		ret &= vc.NormalizeBoneName(mScenePtr);
+		if (!vc.NormalizeBoneName(mScenePtr)) {
+			return FailLoad();
+		}
 		LogAndUpdate(TEXT("NormalizeBoneName"));
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(TEXT("VRM Texture and Material"))
-			ret &= vc.ConvertTextureAndMaterial(out);
+			if (!vc.ConvertTextureAndMaterial(out)) {
+				return FailLoad();
+			}
 			LogAndUpdate(TEXT("ConvertTextureAndMaterial"));
 		}
 		UpdateProgress(40);
 		{
-			bool r = vc.ConvertVrmMeta(out, mScenePtr, pFileDataData, dataSize);	// use texture.
-			if (VRMConverter::Options::Get().IsVRMModel() == true) {
-				ret &= r;
+			const bool bHasMeta = vc.ConvertVrmMeta(out, mScenePtr, pFileDataData, dataSize);
+			if (!out->VrmMetaObject || (!bHasMeta && VRMConverter::Options::Get().IsVRMModel())) {
+				return FailLoad();
 			}
 		}
 		LogAndUpdate(TEXT("ConvertVrmMeta"));
@@ -807,38 +825,44 @@ bool ULoaderBPFunctionLibrary::LoadVRMFileFromMemory(const UVrmAssetListObject *
 
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(TEXT("VRM Skeleton"))
-			ret &= vc.ConvertModel(out);
+			if (!vc.ConvertModel(out) || !out->SkeletalMesh) {
+				return FailLoad();
+			}
 			LogAndUpdate(TEXT("ConvertModel"));
 		}
 
 		//meta rename
-		vc.ConvertVrmMetaPost(out, mScenePtr, pFileDataData, dataSize);
+		if (!vc.ConvertVrmMetaPost(out, mScenePtr, pFileDataData, dataSize)) {
+			return FailLoad();
+		}
 
-		ret &= vc.ConvertRig(out);
+		if (!vc.ConvertRig(out)) {
+			return FailLoad();
+		}
 		LogAndUpdate(TEXT("ConvertRig"));
-		ret &= vc.ConvertIKRig(out);
+		if (!vc.ConvertIKRig(out)) {
+			return FailLoad();
+		}
 		LogAndUpdate(TEXT("ConvertIKRig"));
 		if (out->bSkipMorphTarget == false) {
-			ret &= vc.ConvertMorphTarget(out);
+			if (!vc.ConvertMorphTarget(out)) {
+				return FailLoad();
+			}
 			LogAndUpdate(TEXT("ConvertMorphTarget"));
 		}
-		ret &= vc.ConvertPose(out);
+		if (!vc.ConvertPose(out)) {
+			return FailLoad();
+		}
 		LogAndUpdate(TEXT("ConvertPose"));
-		ret &= vc.ConvertHumanoid(out);
+		if (!vc.ConvertHumanoid(out)) {
+			return FailLoad();
+		}
 		LogAndUpdate(TEXT("ConvertHumanoid"));
 		UpdateProgress(80);
 
-		OutVrmAsset->MeshReturnedData = nullptr;
-		if (ret == false) {
-			RemoveAssetList(out);
-			return false;
-		}
-		{
-			// 後処理。UE5.7ではCreateMeshDescription を呼ぶため必要
-			if (out->SkeletalMesh) {
-				out->SkeletalMesh->PostLoad();
-			}
-		}
+		out->MeshReturnedData = nullptr;
+		// UE 5.7 requires PostLoad for CreateMeshDescription.
+		out->SkeletalMesh->PostLoad();
 	}
 	out->VrmMetaObject->SkeletalMesh = out->SkeletalMesh;
 

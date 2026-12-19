@@ -423,12 +423,54 @@ bool DecompressTGA(
 	return DecompressTGA_helper(0, TGA, TextureData, TextureDataSize, Warn);
 }
 
+// Runtime textures have no editor texture build step. Populate their BGRA8 mip chain here.
+static void BuildRuntimeMips(UTexture2D* Texture)
+{
+	auto& Mips = GetPlatformData(Texture)->Mips;
+	int32 Width = Mips[0].SizeX;
+	int32 Height = Mips[0].SizeY;
+	if (!FMath::IsPowerOfTwo(Width) || !FMath::IsPowerOfTwo(Height)) {
+		return;
+	}
+
+	Texture->NeverStream = true;
+	const bool bSRGB = Texture->SRGB;
+	while (Width > 1 || Height > 1) {
+		auto& Previous = Mips.Last().BulkData;
+		const FColor* Src = static_cast<const FColor*>(Previous.LockReadOnly());
+		const int32 NextWidth = FMath::Max(1, Width / 2);
+		const int32 NextHeight = FMath::Max(1, Height / 2);
+		FTexture2DMipMap* Mip = new FTexture2DMipMap();
+		Mip->SizeX = NextWidth;
+		Mip->SizeY = NextHeight;
+		Mip->BulkData.Lock(LOCK_READ_WRITE);
+		FColor* Dst = reinterpret_cast<FColor*>(Mip->BulkData.Realloc(int64(NextWidth) * NextHeight * sizeof(FColor)));
+		ParallelFor(NextHeight, [=](int32 Y) {
+			for (int32 X = 0; X < NextWidth; ++X) {
+				FLinearColor Sum(0, 0, 0, 0);
+				for (int32 DY = 0; DY < 2; ++DY) {
+					for (int32 DX = 0; DX < 2; ++DX) {
+						const FColor& Pixel = Src[FMath::Min(2 * Y + DY, Height - 1) * Width + FMath::Min(2 * X + DX, Width - 1)];
+						Sum += bSRGB ? FLinearColor::FromSRGBColor(Pixel) : Pixel.ReinterpretAsLinear();
+					}
+				}
+				Dst[Y * NextWidth + X] = (Sum * 0.25f).ToFColor(bSRGB);
+			}
+		});
+		Mip->BulkData.Unlock();
+		Previous.Unlock();
+		Mips.Add(Mip);
+		Width = NextWidth;
+		Height = NextHeight;
+	}
+}
 
 UTexture2D* VRMLoaderUtil::CreateTextureFromImage(FString name, UPackage* package, const void* vBuffer, const size_t Length, bool bGenerateMips, bool bNormal, bool bGreenFlip) {
 
 	const char* Buffer = (const char*)vBuffer;
 	VRMUtil::FImportImage img;
-	if (VRMLoaderUtil::LoadImageFromMemory(Buffer, Length, img) == false) {
+	if (!VRMLoaderUtil::LoadImageFromMemory(Buffer, Length, img) ||
+		img.RawData.Num() != int64(img.SizeX) * img.SizeY * sizeof(FColor)) {
 		return nullptr;
 	}
 	UTexture2D *tex = CreateTexture(img.SizeX, img.SizeY, name, package);
@@ -489,8 +531,9 @@ UTexture2D* VRMLoaderUtil::CreateTextureFromImage(FString name, UPackage* packag
 	tex->AddressY = TA_Wrap;
 
 	if (VRMConverter::IsImportMode() == false) {
-		// skip updateresource. call manuary
-		//tex->UpdateResource();
+		if (bGenerateMips) {
+			BuildRuntimeMips(tex);
+		}
 		return tex;
 	}
 
@@ -535,7 +578,7 @@ UTexture2D* VRMLoaderUtil::CreateTextureFromImage(FString name, UPackage* packag
 UTexture2D* VRMLoaderUtil::CreateTexture(int32 InSizeX, int32 InSizeY, FString name, UPackage* package) {
 	auto format = PF_B8G8R8A8;
 	UTexture2D* NewTexture = NULL;
-	if (InSizeX > 0 && InSizeY > 0 &&
+	if (InSizeX > 0 && InSizeY > 0 && int64(InSizeX) * InSizeY <= MAX_int32 / 4 &&
 		(InSizeX % GPixelFormats[format].BlockSizeX) == 0 &&
 		(InSizeY % GPixelFormats[format].BlockSizeY) == 0)
 	{
@@ -571,6 +614,9 @@ UTexture2D* VRMLoaderUtil::CreateTexture(int32 InSizeX, int32 InSizeY, FString n
 				RF_Public | RF_Standalone
 				);
 		}
+		if (!NewTexture) {
+			return nullptr;
+		}
 		NewTexture->Modify();
 #if WITH_EDITOR
 		NewTexture->PreEditChange(NULL);
@@ -600,6 +646,9 @@ UTexture2D* VRMLoaderUtil::CreateTexture(int32 InSizeX, int32 InSizeY, FString n
 
 
 bool VRMLoaderUtil::LoadImageFromMemory(const void* vBuffer, const size_t Length, VRMUtil::FImportImage& OutImage) {
+	if (!vBuffer || Length == 0) {
+		return false;
+	}
 	const char* Buffer = (const char*)vBuffer;
 
 	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
@@ -618,46 +667,17 @@ bool VRMLoaderUtil::LoadImageFromMemory(const void* vBuffer, const size_t Length
 	}
 	if (ImageWrapper.IsValid()) {
 
+		const int32 Width = ImageWrapper->GetWidth();
+		const int32 Height = ImageWrapper->GetHeight();
+		if (Width <= 0 || Height <= 0 || int64(Width) * Height > MAX_int32 / 4) {
+			return false;
+		}
 		TArray<uint8> RawData;
-		const TArray<uint8>* pRawData = nullptr;
-
-		if (ImageWrapper.IsValid()) {
-			if (ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData) == false) return false;
+		if (!ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData) || RawData.Num() != Width * Height * 4) {
+			return false;
 		}
-		pRawData = &RawData;
-
-		const int Width = FMath::Max(ImageWrapper->GetWidth(), 1);
-		const int Height = FMath::Max(ImageWrapper->GetHeight(), 1);
 		OutImage.Init2DWithOneMip(Width, Height, TSF_BGRA8);
-
-		{
-			uint8* MipData = (uint8*)OutImage.RawData.GetData();
-			if (ImageWrapper.IsValid()) {
-				if (pRawData) {
-					FMemory::Memcpy(MipData, pRawData->GetData(), pRawData->Num());
-				} else {
-					for (int32 y = 0; y < Height; y++)
-					{
-						const uint8* c = pRawData->GetData() + (y * Width);
-						uint8* DestPtr = &MipData[y * Width * sizeof(FColor)];
-						for (int32 x = 0; x < Width; x++)
-						{
-							*DestPtr++ = c[0];
-							*DestPtr++ = c[1];
-							*DestPtr++ = c[2];
-							*DestPtr++ = c[3];
-							c++;
-						}
-					}
-				}
-			} else {
-				//int no = pmxTexNameList.Num();
-				//MipData[0] = (no & 1 ? 255 : 0);
-				//MipData[1] = (no & 2 ? 255 : 0);
-				//MipData[2] = (no & 4 ? 255 : 0);
-				//MipData[3] = 255;
-			}
-		}
+		FMemory::Memcpy(OutImage.RawData.GetData(), RawData.GetData(), RawData.Num());
 		return true;
 	}
 

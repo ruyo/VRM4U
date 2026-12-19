@@ -43,7 +43,7 @@ bool VRMConverter::InitJSON(const uint8* pFileData, size_t dataSize) {
 			(static_cast<uint32_t>(data[offset + 3]) << 24);
 		};
 
-	if (dataSize < 20 || pFileData[0] != 'g' || pFileData[1] != 'l' || pFileData[2] != 'T' || pFileData[3] != 'F') {
+	if (!pFileData || dataSize < 20 || pFileData[0] != 'g' || pFileData[1] != 'l' || pFileData[2] != 'T' || pFileData[3] != 'F') {
 		return false;
 	}
 	const uint32_t glTFversion = readData(pFileData, 4);
@@ -62,7 +62,7 @@ bool VRMConverter::InitJSON(const uint8* pFileData, size_t dataSize) {
 			UE_LOG(LogVRM4ULoader, Warning, TEXT("Content format is not JSON (glTF 1.0)"));
 			return false;
 		}
-		if (20 + content_length > dataSize) {
+		if (content_length > dataSize - 20) {
 			UE_LOG(LogVRM4ULoader, Warning, TEXT("Content length exceeds file size"));
 			return false;
 		}
@@ -74,7 +74,7 @@ bool VRMConverter::InitJSON(const uint8* pFileData, size_t dataSize) {
 			UE_LOG(LogVRM4ULoader, Warning, TEXT("First chunk is not JSON"));
 			return false;
 		}
-		if (20 + chunk_length > dataSize) {
+		if (chunk_length > dataSize - 20) {
 			UE_LOG(LogVRM4ULoader, Warning, TEXT("Chunk length exceeds file size"));
 			return false;
 		}
@@ -102,7 +102,10 @@ void VRMConverter::GetVRMMeta(const aiScene *mScenePtr, UVrmLicenseObject *& a, 
 
 bool VRMConverter::ConvertVrmFirst(UVrmAssetListObject* vrmAssetList, const uint8* pData, size_t dataSize) {
 
-	// material
+	if (jsonData.IsEnable() && (!jsonData.doc.IsObject() ||
+		!jsonData.doc.HasMember("materials") || !jsonData.doc["materials"].IsArray())) {
+		return true; // glTF can use the default material.
+	}
 	if (VRMConverter::Options::Get().IsVRM10Model()) {
 		// mtoon params
 		vrmAssetList->MaterialHasMToon.Empty();

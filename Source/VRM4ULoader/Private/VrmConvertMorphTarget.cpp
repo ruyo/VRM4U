@@ -128,13 +128,14 @@ static bool readMorph2(TArray<FMorphTargetDelta> &MorphDeltas, aiString targetNa
 			}
 
 			if (aiM.mNumVertices != aiA.mNumVertices) {
-				UE_LOG(LogVRM4ULoader, Warning, TEXT("test18.\n"));
+				UE_LOG(LogVRM4ULoader, Warning, TEXT("Skipping morph with mismatched vertex count."));
+				continue;
 			}
 
 			TArray<FMorphTargetDelta> tmpData;
 			tmpData.Reserve(aiA.mNumVertices);
 
-			bool bIncludeNormal = VRMConverter::Options::Get().IsEnableMorphTargetNormal();
+			const bool bIncludeNormal = VRMConverter::Options::Get().IsEnableMorphTargetNormal() && aiA.mNormals && aiM.mNormals;
 
 			int VertexCount = 0;
 
