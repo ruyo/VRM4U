@@ -1,10 +1,11 @@
 // VRM4U Copyright (c) 2021-2026 Haruyoshi Yamamoto. This software is released under the MIT License.
 #pragma once
 
+#include "Misc/EngineVersionComparison.h"
 #include "RenderGraphBuilder.h"
 #include "HAL/IConsoleManager.h"
 
-// UE 5.8/5.9 keep FTranslucencyLightingVolumeTextures local to the deferred renderer.
+// UE 5.6-5.9 keep FTranslucencyLightingVolumeTextures local to the deferred renderer.
 // Isolate the private registry dependency here. Never retain an RDG texture across graphs.
 namespace VrmLightDirectionTLV
 {
@@ -28,7 +29,11 @@ inline FRDGTextureRegistry& Registry(FRDGBuilder& Graph)
 
 inline bool FindBeforeBlur(FRDGBuilder& Graph, FRDGTextureHandle First, FRDGTextureRef& Inner, FRDGTextureRef& Outer)
 {
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+	static const auto* Blur = IConsoleManager::Get().FindConsoleVariable(TEXT("r.TranslucencyVolumeBlur"));
+#else
 	static const auto* Blur = IConsoleManager::Get().FindConsoleVariable(TEXT("r.TranslucencyLightingVolume.Blur"));
+#endif
 	if (!Blur || !First.IsValid() || FRDGBuilder::IsImmediateMode()) return false;
 
 	// Each generation is an inner / outer pair in a single-view family. The final spatial

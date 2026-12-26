@@ -1,6 +1,6 @@
 # Vrm Light Direction
 
-UE 5.8・5.9 用の Scene Component です。コンポーネントの位置で複数の光の寄与を合成し、ローカル +X を光が進む方向に向けます。Directional Light と Lumen は不要です。最も強いライトの Actor を特定する機能はありません。
+UE 5.6〜5.9 用の Scene Component です。コンポーネントの位置で複数の光の寄与を合成し、ローカル +X を光が進む方向に向けます。Directional Light と Lumen は不要です。最も強いライトの Actor を特定する機能はありません。
 
 ## 頭の影を首や肩に落とす
 
@@ -42,9 +42,9 @@ Skeletal Mesh
 
 ## 検証
 
-Win64 / D3D12 / SM6 のエディターで `VRM4U.Render.LightDirection` と `VRM4U.Render.MeshShadowCapture` を実行します。前者は新規マップを作るため、独立したテストプロセスで実行してください。ライトを挟む2点の向き、子の位置、仰角、補助ビュー、光源の移動、一方の登録解除、回転補正、消灯時の復帰を確認します。
+Win64 / D3D12 / SM6 のエディターで `VRM4U.Render.LightDirection` と `VRM4U.Render.MeshShadowCapture` を実行します。前者は新規マップを作るため、独立したテストプロセスで実行してください。ライトを挟む2点の向き、子の位置、仰角、補助ビュー、光源の移動、一方の登録解除、回転補正、消灯時の復帰、同じ強さの2灯の合成と相殺を確認します。
 
-実装を確認した主なエンジンソースは UE 5.8・5.9 の `Engine/Source/Runtime/` 以下にあります。
+実装を確認した主なエンジンソースは UE 5.6〜5.9 の `Engine/Source/Runtime/` 以下にあります。
 
 - `Renderer/Private/TranslucentLighting.cpp`、`DeferredShadingRenderer.cpp`、`SceneRendering.cpp`
 - `Engine/Public/SceneView.h`、`SceneViewExtension.h`

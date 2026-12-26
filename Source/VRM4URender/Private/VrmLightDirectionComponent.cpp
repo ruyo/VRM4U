@@ -2,7 +2,7 @@
 #include "VrmLightDirectionComponent.h"
 #include "Misc/EngineVersionComparison.h"
 
-#if !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 #include "VrmLightDirectionTLV.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
@@ -65,8 +65,16 @@ struct FPending
 	TArray<FSample> Samples;
 	uint64 Serial = 0;
 
+	// Before 5.8 the fence is reset by EnqueueCopy, not when its RDG pass is added.
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	TAtomic<bool> bCopySubmitted{false};
+#endif
+
 	void Poll()
 	{
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+		if (!bCopySubmitted.Load()) return;
+#endif
 		if (Samples.IsEmpty() || !Buffer.IsReady()) return;
 		const auto* Data = static_cast<const FVector4f*>(Buffer.Lock(Samples.Num() * sizeof(FVector4f)));
 		for (int32 I = 0; I < Samples.Num(); ++I)
@@ -134,8 +142,19 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FFamilyDa
 	TShaderMapRef<FVrmLightDirectionCS> Shader(GetGlobalShaderMap(View.GetFeatureLevel()));
 	FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("VRM.LightDirection %d", Count), Shader, Params,
 		FIntVector(FMath::DivideAndRoundUp(Count, 64), 1, 1));
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	// A second view family may poll this slot before the graph executes the copy.
+	Slot.bCopySubmitted.Store(false);
+	AddReadbackBufferPass(Graph, RDG_EVENT_NAME("VRM.LightDirection.Readback"), Output,
+		[&Slot, Output, Bytes](FRDGAsyncTask, FRHICommandList& RHICmdList)
+		{
+			Slot.Buffer.EnqueueCopy(RHICmdList, Output->GetRHI(), Bytes);
+			Slot.bCopySubmitted.Store(true);
+		});
+#else
 	Slot.Buffer.ResetReady();
 	AddEnqueueCopyPass(Graph, &Slot.Buffer, Output, Bytes);
+#endif
 }
 }
 
@@ -225,7 +244,7 @@ public:
 
 UVrmLightDirectionComponent::UVrmLightDirectionComponent()
 {
-#if !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
 	bTickInEditor = true;
@@ -236,7 +255,7 @@ UVrmLightDirectionComponent::UVrmLightDirectionComponent()
 void UVrmLightDirectionComponent::OnRegister()
 {
 	Super::OnRegister();
-#if !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	if (!FApp::CanEverRender() || GUsingNullRHI || !GetWorld() || !GetWorld()->Scene ||
 		GetWorld()->Scene->GetFeatureLevel() < ERHIFeatureLevel::SM5) return;
 	LastAzimuth = FallbackRotation.Yaw;
@@ -246,7 +265,7 @@ void UVrmLightDirectionComponent::OnRegister()
 
 void UVrmLightDirectionComponent::OnUnregister()
 {
-#if !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	if (Extension) Extension->Remove(*this);
 	Extension.Reset();
 	Sample.Reset();
@@ -260,7 +279,7 @@ void UVrmLightDirectionComponent::OnUnregister()
 void UVrmLightDirectionComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-#if !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	if (!Sample) return;
 	FVector Ray;
 	{

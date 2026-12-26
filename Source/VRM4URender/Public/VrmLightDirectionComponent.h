@@ -8,7 +8,7 @@
 class FVrmLightDirectionExtension;
 struct FVrmLightDirectionSample;
 
-/** Rotates local +X along incoming light at this component's location (UE 5.8/5.9).
+/** Rotates local +X along incoming light at this component's location (UE 5.6-5.9).
  * Attach to a bone and place the shadow projector behind it on local -X. */
 UCLASS(BlueprintType, ClassGroup=VRM4U, meta=(BlueprintSpawnableComponent))
 class VRM4URENDER_API UVrmLightDirectionComponent : public USceneComponent

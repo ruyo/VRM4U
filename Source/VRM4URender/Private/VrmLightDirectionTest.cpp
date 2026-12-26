@@ -2,7 +2,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/EngineVersionComparison.h"
 
-#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 8, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 #include "VrmLightDirectionComponent.h"
 #include "CanvasTypes.h"
 #include "Components/PointLightComponent.h"
@@ -46,13 +46,18 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Child->SetRelativeLocation(FVector(-30, 0, 0));
 	Child->RegisterComponent();
 	A->FallbackRotation = FRotator(-30, 45, 0);
-	auto* Light = NewObject<UPointLightComponent>(World->SpawnActor<AActor>());
-	Light->SetMobility(EComponentMobility::Movable);
-	Light->SetIntensityUnits(ELightUnits::Candelas);
-	Light->SetIntensity(100);
-	Light->SetAttenuationRadius(1000);
-	Light->SetWorldLocation(FVector(200, 0, 0));
-	Light->RegisterComponent();
+	auto MakeLight = [World](FVector Position)
+	{
+		auto* Point = NewObject<UPointLightComponent>(World->SpawnActor<AActor>());
+		Point->SetMobility(EComponentMobility::Movable);
+		Point->SetIntensityUnits(ELightUnits::Candelas);
+		Point->SetIntensity(100);
+		Point->SetAttenuationRadius(1000);
+		Point->SetWorldLocation(Position);
+		Point->RegisterComponent();
+		return Point;
+	};
+	auto* Light = MakeLight(FVector(200, 0, 0));
 
 	// Use a real primary view. Auxiliary captures must not drive an attached component.
 	auto* RT = NewObject<UTextureRenderTarget2D>();
@@ -124,6 +129,15 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Light->SetIntensity(0);
 	TestTrue(TEXT("Darkness clears the sample"), DrawUntil([&] { return !A->bHasLightDirection; }));
 	TestTrue(TEXT("Darkness restores fallback"), A->GetComponentQuat().Equals(A->FallbackRotation.Quaternion(), .001));
+
+	// Equal lights at right angles should give a diagonal. Opposed lights should cancel.
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Light->SetIntensity(100);
+	auto* Second = MakeLight(FVector(0, -200, 0));
+	const FVector Diagonal = FVector(-1, 1, 0).GetSafeNormal();
+	TestTrue(TEXT("Equal lights bisect the angle"), DrawUntil([&] { return A->LightDirection.Equals(Diagonal, .02); }));
+	Second->SetWorldLocation(FVector(-200, 0, 0));
+	TestTrue(TEXT("Opposite lights cancel"), DrawUntil([&] { return !A->bHasLightDirection; }));
 	return true;
 }
 #endif
