@@ -1,0 +1,37 @@
+// Sample both cascades of the existing translucency lighting volume, one thread per component.
+#include "/Engine/Private/Common.ush"
+
+Texture3D<float4> InnerLighting;
+Texture3D<float4> OuterLighting;
+SamplerState VolumeSampler;
+StructuredBuffer<float4> Points;
+RWStructuredBuffer<float4> Results;
+uint PointCount;
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= PointCount) return;
+	float4 Point = Points[Id.x];
+	float3 InnerUV = (Point.xyz - View.TranslucencyLightingVolumeMin[0].xyz) * View.TranslucencyLightingVolumeInvSize[0].xyz;
+	float3 OuterUV = (Point.xyz - View.TranslucencyLightingVolumeMin[1].xyz) * View.TranslucencyLightingVolumeInvSize[1].xyz;
+	float3 SH;
+	if (all(InnerUV >= 0) && all(InnerUV <= 1))
+		SH = InnerLighting.SampleLevel(VolumeSampler, InnerUV, 0).xyz;
+	else if (all(OuterUV >= 0) && all(OuterUV <= 1))
+		SH = OuterLighting.SampleLevel(VolumeSampler, OuterUV, 0).xyz;
+	else
+	{
+		Results[Id.x] = 0;
+		return;
+	}
+
+	// First-order real SH basis in SHCommon.ush. This vector points toward the source.
+	float3 ToLight = float3(-SH.z, -SH.x, SH.y) / 0.48860251;
+	float3 Weight = View.SkyLightColor.rgb * float3(0.2126, 0.7152, 0.0722);
+	float3 Sky = View.SkyIrradianceEnvironmentMap[0].xyz * Weight.r
+		+ View.SkyIrradianceEnvironmentMap[1].xyz * Weight.g
+		+ View.SkyIrradianceEnvironmentMap[2].xyz * Weight.b;
+	// Difference between opposite normals cancels the constant and second-order sky terms.
+	Results[Id.x] = float4(-(ToLight + 2.0 * Point.w * Sky), 0);
+}
