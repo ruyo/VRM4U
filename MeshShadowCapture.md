@@ -7,13 +7,29 @@ UE 5.4 以降の Windows / D3D12 / SM6 を対象とします。ライトや追�
 1. Blueprint で、描画対象のメッシュの子孫に Vrm Mesh Shadow Capture を配置します。間に Scene Component を複数挟めます。アタッチ階層を上にたどり、最初に見つかった Skeletal Mesh、Poseable Mesh または Vrm Poseable Mesh を描画します。対象がなければ深度と投影情報をクリアします。
 2. メッシュの直下にあるコンポーネントの親ソケットに頭ボーンを指定します。投影の位置と向きは Vrm Mesh Shadow Capture 自身で決まり、ローカル +X が投影方向です。前髪の斜め上から顔に向けて調整します。幅は Ortho Width、奥行きは Near Plane と Far Plane で指定します。単位は cm です。コンポーネントの Scale は投影サイズに使いません。
 3. Material Slots に前髪の**スロット名**を指定します。空配列はすべてのスロット、存在しない名前だけの配列は描画なしです。前髪と後ろ髪が同じスロットの場合は同時に描画されます。
-4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position の XYZ を WorldPosition に直接つなぎ、PixelNormalWS を NormalWS につなぎます。BiasCm は Scalar で、例では 0.2 cm にします。
+4. 顔のマテリアルに Texture Object Parameter を2個作り、ShadowDepth と ShadowProjectionData と名付けます。両方を Custom ノードの同名入力につなぎ、Absolute World Position の XYZ を WorldPosition に直接つなぎ、PixelNormalWS を NormalWS につなぎます。Scalar Parameter を4個作り、`BiasCm` に 0.2 cm、`MaxShadowDistance` に 5 cm、`ShadowFadeDistance` に 2 cm、`ViewFadeStrength` に 0.8 を設定して同名の入力につなぎます。
 5. Custom ノードの Include File Paths に `/VRM4UShaders/Private/VrmShadowAtlas.ush` を追加し、出力を Float 1 にします。
 6. BeginPlay で顔の Dynamic Material Instance を作り、コンポーネントの Apply To Material に渡します。複数の顔マテリアルにはそれぞれ設定します。RT の参照先を切り替えたときは再設定します。
 
 ```hlsl
-return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0);
+return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0, MaxShadowDistance, ShadowFadeDistance, Parameters.CameraVector, ViewFadeStrength);
 ```
+
+### 近くの面だけに影を落とす
+
+距離は、深度マップに記録された一番手前の面から影を受ける位置まで、投影方向に沿って測ります。前髪だけを対象にするときは Material Slots で前髪を選んでください。キャプチャの Near Plane と Far Plane の範囲内で有効です。
+
+上の設定では正面を向いた受け面の影は 3 cm まで元の濃さで、4 cm で半分、5 cm 以上で消えます。PCF は各サンプルの影を距離に応じて線形に弱めてから平均します。背面は距離にかかわらず影なしです。テクスチャの追加やキャプチャの変更は不要です。
+
+### 後ろから見たときに影を薄くする
+
+`ViewFadeStrength` が 0.8 の場合、正面から見た影の濃さを 100% とすると、真横で 80%、真後ろで 20% になります。距離による濃さと掛け合わせるため、上の例で 4 cm 離れた面を真後ろから見ると、元の濃さの 10% になります。投影元に背を向けた面は引き続き影なしです。
+
+MeshShadow のローカル +X がキャラの前から後ろへ向くようにします。親の +X がキャラの正面なら、相対回転の Yaw を 180°、Roll を 0° にして、Pitch で投影角度を調整します。真下に投影する場合も Yaw を合わせてください。正面はワールドの上方向と投影の右方向（ローカル +Y）の外積から求めるため、頭にアタッチすると頭の回転にも追従します。
+
+投影行列の読み取りを再利用し、`Parameters.CameraVector` と正面を水平面で比較します。カメラ用の入力ピンや Blueprint の更新は不要です。水平成分がゼロの場合は視点フェードを適用しません。
+
+従来の7引数の呼び出しは距離・視点フェードなし、9引数は距離フェードのみです。距離フェード対応済みの Custom ノードには `ViewFadeStrength` の入力を1つ追加し、上のコードに差し替えます。
 
 ### 影の取得元に合わせた関数の選択
 
@@ -23,7 +39,7 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorld
 | 通常ライト、VSM、または取得元を切り替える場合 | `VrmSampleShadowMap` |
 | 画面空間の RT_ShadowMask | `VrmSampleShadowMask` |
 
-Vrm Scene Capture 2D のライト用アトラスでは、同じキャプチャの `RT_ShadowDepth` と `ShadowProjectionData` を受け側の `ShadowDepth` と `ShadowProjectionData` に設定します。Custom ノードの入力名と型は Mesh Shadow と共通です。
+Vrm Scene Capture 2D のライト用アトラスでは、同じキャプチャの `RT_ShadowDepth` と `ShadowProjectionData` を受け側の `ShadowDepth` と `ShadowProjectionData` に設定します。距離と視点のフェードは Mesh Shadow 専用です。
 
 ```hlsl
 return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0);
@@ -33,7 +49,7 @@ return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosi
 
 ### 位置精度と影の輪郭
 
-- 両関数とも引数は7つです。入力ピン名は `WorldPosition` です。UE が生成する高精度側の変数 `LWCWorldPosition` を `WSToDF` に渡します。手前で float3 に変換すると精度が失われます。投影原点の High / Low を引いてから相対座標を float3 にします。
+- 入力ピン名は `WorldPosition` です。UE が生成する高精度側の変数 `LWCWorldPosition` を `WSToDF` に渡します。手前で float3 に変換すると精度が失われます。投影原点の High / Low を引いてから相対座標を float3 にします。
 - 受け面の法線と投影元へ向かう方向のなす角が約75度から90度の間で、影の強さを滑らかに下げます。真横・背面では影が消えます。法線マップを反映するため、影の結果をマテリアルの Normal 入力に戻さないでください。
 - 品質1は1点比較です。Tent PCF の範囲は品質2で 2×2、品質3で 4×4、品質4以上で 6×6 です。中心に近いほど比較結果を強く反映し、タイル外と未割当サンプルは重みから除きます。品質2は従来のバイリニアと同じ重みです。
 - PCF 時は位置の画面微分で求めた受け面の傾きから、各テクセルの中心に合わせて比較深度を補正します。補正量には上限を設け、面を求められないときは BiasCm のみを使います。背面フェードには PixelNormalWS を使います。
@@ -49,6 +65,10 @@ return VrmSampleShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosi
 | BiasCm | 深度比較のバイアス。単位は cm。例では 0.2 |
 | usePCF | true でフィルタ有効、false で1点比較 |
 | qualityOverride | 0 で出力側の品質を使用。1 は1点、2～4 はフィルタ範囲を拡大 |
+| MaxShadowDistance | MeshShadow の最大距離（cm）。省略または 0 以下で距離制限なし |
+| ShadowFadeDistance | 最大距離の手前で影を薄くする幅（cm）。省略または 0 以下で即座に切り替え。最大距離を超える幅は最大距離に制限 |
+| ToCamera | 受け面からカメラへ向かうベクトル。Custom ノード内で `Parameters.CameraVector` を渡す |
+| ViewFadeStrength | 真後ろで影を弱める割合。0 で無効、1 で完全に消える |
 
 画面空間の RT_ShadowMask だけは別関数です。Custom ノードの出力を Float 3 にし、Texture Object と ScreenPosition の ViewportUV を渡します。
 

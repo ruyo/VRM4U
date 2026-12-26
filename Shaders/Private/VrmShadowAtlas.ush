@@ -1,16 +1,27 @@
 #pragma once
 
+// MeshShadow only. Gap is measured from the biased receiver in reversed Z.
+// Range holds the bias-adjusted cutoff and inverse fade width in the same units.
+float4 VrmApplyMeshShadowRange(float4 lit, float4 gap, float2 range)
+{
+	if (range.x <= 0) return lit;
+	float4 fade = range.y > 0 ? saturate(1.0 + (gap - range.x) * range.y) : step(range.x, gap);
+	return max(lit, fade);
+}
+
 // Shadow atlas and mesh captures use a separable tent over a 2/4/6-texel footprint.
 // The native 2D mask path retains box filtering. Unmapped atlas samples stay excluded.
 float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float2 uv,
-	float compareDepth, bool reversedZ, int quality, bool dense = false, bool tent = false, float2 depthPerTexel = 0)
+	float compareDepth, bool reversedZ, int quality, bool dense = false, bool tent = false, float2 depthPerTexel = 0,
+	float2 meshRange = 0)
 {
 	int2 center = min(int2(uv * tileSize), tileSize - 1);
 	if (quality <= 1) // Includes metadata from captures made before PCF was added.
 	{
 		float depth = Atlas.Load(int3(tileOrigin + center, 0)).r;
 		if (!dense && depth < 0) return -1;
-		return reversedZ ? compareDepth >= depth : compareDepth <= depth;
+		float lit = reversedZ ? compareDepth >= depth : compareDepth <= depth;
+		return VrmApplyMeshShadowRange(lit, depth - compareDepth, meshRange).x;
 	}
 
 	uint width, height;
@@ -55,6 +66,7 @@ float VrmFilterShadowTile(Texture2D Atlas, int2 tileOrigin, int2 tileSize, float
 			float4 weights = wx.xyxy * wy.xxyy;
 			if (!dense) weights *= (depths >= 0);
 			float4 lit = reversedZ ? tapDepth >= depths : tapDepth <= depths;
+			lit = VrmApplyMeshShadowRange(lit, depths - tapDepth, meshRange);
 			visibleWeight += dot(weights, lit);
 			validWeight += dot(weights, float4(1,1,1,1));
 		}
@@ -180,22 +192,36 @@ float2 VrmMeshReceiverSlope(float3 plane, float3 gradU, float3 gradV, float3 gra
 
 // Quality 2 is one 2x2 gather on a fully populated texture. At the border
 // discard outside taps by clamping the interpolation weights only.
-float VrmMeshPCF2(Texture2D Depth, float2 size, float2 uv, float compareDepth, float2 slope)
+float VrmMeshPCF2(Texture2D Depth, float2 size, float2 uv, float compareDepth, float2 slope, float2 meshRange = 0)
 {
 	float2 texel = uv * size - 0.5;
 	float2 base = floor(texel);
 	float4 depths = Depth.GatherRed(GlobalPointClampedSampler, (base + 1) / size).wzxy;
 	float2 dx = base.x + float2(0, 1) - texel.x;
 	float2 dy = base.y + float2(0, 1) - texel.y;
-	float4 lit = saturate(compareDepth + dx.xyxy * slope.x + dy.xxyy * slope.y) >= depths;
+	float4 tapDepth = saturate(compareDepth + dx.xyxy * slope.x + dy.xxyy * slope.y);
+	float4 lit = VrmApplyMeshShadowRange(tapDepth >= depths, depths - tapDepth, meshRange);
 	float2 weight = clamp(texel, 0.0, size - 1.0) - base;
 	float2 rows = lerp(lit.xz, lit.yw, weight.x);
 	return lerp(rows.x, rows.y, weight.y);
 }
 
+// U is the projector's +Y axis. For a projector aimed from front to back,
+// world up cross +Y points to the character's front, even for a top-down capture.
+float VrmMeshViewWeight(float2 rightXY, float2 toCameraXY, float strength)
+{
+	float2 front = float2(-rightXY.y, rightXY.x);
+	float lengthsSq = dot(front, front) * dot(toCameraXY, toCameraXY);
+	if (strength <= 0 || lengthsSq <= 1.e-30) return 1.0;
+	float cosine = dot(front, toCameraXY) * rsqrt(lengthsSq);
+	float rear = saturate(0.5 - 0.5 * cosine);
+	return 1.0 - saturate(strength) * rear * rear;
+}
+
 // MeshShadowCapture only: one orthographic reversed-Z map covering the whole texture.
 float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 WorldPosition, float3 NormalWS,
-	float Bias, bool usePCF, int qualityOverride)
+	float Bias, bool usePCF, int qualityOverride, float MaxShadowDistance = 0, float ShadowFadeDistance = 0,
+	float3 ToCamera = 0, float ViewFadeStrength = 0)
 {
 	float3 plane = VrmReceiverPlane(WorldPosition);
 	float3 row0 = Metadata.Load(int3(3, 0, 0)).xyz;
@@ -203,6 +229,7 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 	float3 row2 = Metadata.Load(int3(5, 0, 0)).xyz;
 	float3 dz = float3(row0.z, row1.z, row2.z);
 	float facing = VrmShadowFacing(NormalWS, dz);
+	facing *= VrmMeshViewWeight(float2(row0.x, row1.x), ToCamera.xy, ViewFadeStrength);
 	[branch]
 	if (facing <= 0.0) return 1.0;
 
@@ -215,7 +242,16 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 	if (offset.w <= 0 || any(p < 0) || any(p.xy >= 1) || p.z > 1) return 1.0;
 
 	float depthScale = length(dz);
-	float compareDepth = p.z + max(Bias, 0) * depthScale;
+	float biasCm = max(Bias, 0);
+	float compareDepth = p.z + biasCm * depthScale;
+	float2 meshRange = 0;
+	if (MaxShadowDistance > 0)
+	{
+		if (MaxShadowDistance <= biasCm) return 1.0;
+		// Convert cm once, outside the PCF loop. Bias must not move the fade endpoints.
+		float fadeDepth = clamp(ShadowFadeDistance, 0.0, MaxShadowDistance) * depthScale;
+		meshRange = float2((MaxShadowDistance - biasCm) * depthScale, fadeDepth > 0 ? rcp(fadeDepth) : 0);
+	}
 	int quality = usePCF ? (qualityOverride > 0 ? qualityOverride : int(originAndQuality.w)) : 1;
 	uint width, height;
 	Depth.GetDimensions(width, height);
@@ -224,7 +260,8 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 	if (quality <= 1)
 	{
 		int2 center = min(int2(p.xy * size), size - 1);
-		visibility = compareDepth >= Depth.Load(int3(center, 0)).r;
+		float depth = Depth.Load(int3(center, 0)).r;
+		visibility = VrmApplyMeshShadowRange(compareDepth >= depth, depth - compareDepth, meshRange).x;
 	}
 	else
 	{
@@ -232,9 +269,9 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 			float3(row0.y, row1.y, row2.y), dz, size);
 		[branch]
 		if (quality == 2)
-			visibility = VrmMeshPCF2(Depth, size, p.xy, compareDepth, slope);
+			visibility = VrmMeshPCF2(Depth, size, p.xy, compareDepth, slope, meshRange);
 		else
-			visibility = VrmFilterShadowTile(Depth, 0, size, p.xy, compareDepth, true, quality, true, true, slope);
+			visibility = VrmFilterShadowTile(Depth, 0, size, p.xy, compareDepth, true, quality, true, true, slope, meshRange);
 	}
 	return lerp(1.0, visibility, facing);
 }
