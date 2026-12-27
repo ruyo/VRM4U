@@ -11,6 +11,8 @@
 #include "ShaderCompiler.h"
 #include "CanvasTypes.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Components/RectLightComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
@@ -202,7 +204,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 		const FVector Ray(Rows[9].R, Rows[9].G, Rows[9].B);
 		const FVector Origin(Rows[7].R + Rows[8].R, Rows[7].G + Rows[8].G, Rows[7].B + Rows[8].B);
 		TestTrue(FString::Printf(TEXT("Shadow direction %s matches %s"), *Ray.ToString(), *Expected.ToString()), Ray.Equals(Expected, .025));
-		TestTrue(TEXT("Projector rotates around its sensor"), Origin.Equals(-Ray * 300, .01));
+		TestTrue(TEXT("Projector rotates around its sensor"), Origin.Equals(Sensor->GetComponentLocation() - Ray * 300, .01));
 		int32 Area = 0;
 		for (const auto& Pixel : Read(C->ShadowDepth))
 			if (Pixel.R > 0 && Pixel.R < 1) ++Area;
@@ -240,6 +242,79 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Capture();
 	Check(Original, FVector(-FMath::Sqrt(.75), 0, -.5));
 	TestTrue(TEXT("GPU projection leaves transform alone"), Sensor->GetForwardVector().Equals(FVector::ForwardVector));
+
+	// A single capture must see changed lights even with an unticked sensor and a TLV sibling.
+	TestTrue(TEXT("TLV remains the default"), Sensor->LightSource == EVrmLightDirectionSource::TLV);
+	Sensor->LightSource = EVrmLightDirectionSource::DirectLights;
+	Sensor->MinElevation = -90;
+	auto Probe = [&](FVector Expected, bool bCut = false)
+	{
+		Capture(bCut);
+		Check(Original, Expected);
+		Check(BuiltIn, Expected);
+	};
+	Probe(X);
+	Sensor->SetWorldLocation(FVector(0, 50, 0));
+	Probe(FVector(-200, 50, 0).GetSafeNormal());
+	Sensor->SetWorldLocation(FVector::ZeroVector);
+	Light->SetWorldLocation(FVector(0, 200, 0));
+	Original->CaptureShadow();
+	BuiltIn->CaptureShadow();
+	Draw(false);
+	Draw();
+	Check(Original, Y);
+	Check(BuiltIn, Y);
+
+	Sensor->RotationSpeed = .1f;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Probe(X, true);
+	Light->SetWorldLocation(FVector(0, 200, 0));
+	Probe(X); // Smoothing resumes.
+	Sensor->RotationSpeed = 0;
+	Probe(Y);
+	A->LightSource = EVrmLightDirectionSource::DirectLights;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Probe(X);
+	TestTrue(TEXT("Direct readback reaches the component"), DrawUntil([&] { return A->LightDirection.X < -.98; }));
+	Second->SetWorldLocation(FVector(0, 200, 0));
+	Second->SetIntensity(100);
+	Probe((X + Y).GetSafeNormal());
+	Second->SetIntensity(300);
+	Probe((X + Y * 3).GetSafeNormal());
+	Second->SetLightingChannels(false, true, false);
+	Probe(X);
+	Mesh->SetLightingChannels(false, true, false);
+	Probe(Y);
+	Mesh->SetLightingChannels(true, false, false);
+	Second->UnregisterComponent();
+	Probe(X);
+
+	auto MakeAreaLight = [](ULocalLightComponent* Source)
+	{
+		Source->SetMobility(EComponentMobility::Movable);
+		Source->SetIntensityUnits(ELightUnits::Candelas);
+		Source->SetIntensity(100);
+		Source->SetAttenuationRadius(1000);
+		Source->SetCastShadows(false);
+		Source->SetWorldLocationAndRotation(FVector(0, 200, 0), FRotator(0, -90, 0));
+		Source->RegisterComponent();
+	};
+	auto* Spot = NewObject<USpotLightComponent>(World->SpawnActor<AActor>());
+	MakeAreaLight(Spot);
+	Probe((X + Y).GetSafeNormal());
+	Spot->SetWorldRotation(FRotator(0, 90, 0));
+	Probe(X);
+	auto* Rect = NewObject<URectLightComponent>(World->SpawnActor<AActor>());
+	MakeAreaLight(Rect);
+	Spot->SetWorldLocationAndRotation(FVector(0, 0, 200), FRotator(-90, 0, 0));
+	Probe(FVector(-1, -1, -1).GetSafeNormal());
+	Spot->UnregisterComponent();
+	Rect->SetWorldRotation(FRotator(0, 90, 0));
+	Probe(X);
+	Rect->UnregisterComponent();
+	Light->SetIntensity(0);
+	Probe(Sensor->FallbackRotation.Vector());
+	Sensor->LightSource = A->LightSource = EVrmLightDirectionSource::TLV;
 
 	// A moving pivot and the lagging CPU rotation must not move the GPU rig twice.
 	Light->SetIntensity(0);

@@ -8,6 +8,15 @@
 class FVrmLightDirectionExtension;
 struct FVrmLightDirectionSample;
 
+UENUM(BlueprintType)
+enum class EVrmLightDirectionSource : uint8
+{
+	/** Sample the existing translucency lighting volume after lighting. */
+	TLV UMETA(DisplayName="TLV"),
+	/** Estimate unoccluded incident light from this frame's GPUScene before MeshShadow draws. */
+	DirectLights UMETA(DisplayName="Direct Lights")
+};
+
 /** Rotates local +X along incoming light at this component's location (UE 5.6-5.9).
  * Attach to a bone and place the shadow projector behind it on local -X. */
 UCLASS(BlueprintType, ClassGroup=VRM4U, meta=(BlueprintSpawnableComponent))
@@ -17,8 +26,12 @@ class VRM4URENDER_API UVrmLightDirectionComponent : public USceneComponent
 public:
 	UVrmLightDirectionComponent();
 
+	/** Direct Lights can drive GPU MeshShadow in the same frame. It ignores occlusion and sky lighting. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction")
+	EVrmLightDirectionSource LightSource = EVrmLightDirectionSource::TLV;
+
 	/** Multiplier on the directional part of the Sky Light. Zero uses only local TLV lighting. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0", EditCondition="LightSource == EVrmLightDirectionSource::TLV"))
 	float SkyLightWeight = 1.f;
 
 	/** Exponential response rate per second. Zero snaps to the latest available sample. */

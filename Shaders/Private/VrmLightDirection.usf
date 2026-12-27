@@ -1,17 +1,51 @@
-// Sample both cascades of the existing translucency lighting volume, one thread per component.
 #include "/Engine/Private/Common.ush"
 
 #include "/Engine/Private/Quaternion.ush"
 
-Texture3D<float4> InnerLighting;
-Texture3D<float4> OuterLighting;
-SamplerState VolumeSampler;
 StructuredBuffer<float4> Points;
 StructuredBuffer<float4> Previous;
 RWStructuredBuffer<float4> Rotations;
 RWStructuredBuffer<float4> Results;
 uint PointCount;
 
+#if VRM_DIRECT_LIGHTS
+#include "/Engine/Private/SceneData.ush"
+#include "/Engine/Shared/LightDefinitions.h"
+
+StructuredBuffer<float4> ActiveLights;
+uint LightCount;
+groupshared float3 RaySums[64];
+
+// The list is shared by all sensors. Evaluate one light per lane, then reduce the
+// incident vectors in the group. No previous-frame data or shadow maps are needed.
+float3 DirectRay(float4 item, FDFVector3 origin, uint channels)
+{
+	if ((uint(item.w) & channels) == 0) return 0;
+	FLightSceneData light = GetLightSceneData(uint(item.x));
+	uint kind = uint(item.z);
+	float weight = item.y * light.DiffuseScale;
+	if (kind == LIGHT_TYPE_DIRECTIONAL) return -light.Direction * weight;
+
+	float3 toLight = DFSubtractDemote(light.WorldPosition, origin);
+	float d2 = dot(toLight, toLight);
+	float t = d2 * light.InvRadius * light.InvRadius;
+	if (t >= 1 || d2 < 1.e-6 || light.InvRadius <= 0) return 0;
+	float3 L = toLight * rsqrt(d2);
+	float window = 1 - t*t;
+	weight *= light.FalloffExponent == 0 ? window*window / (1+d2) : pow(1-t, light.FalloffExponent);
+	float cone = dot(L, light.Direction);
+	if (kind == LIGHT_TYPE_SPOT)
+	{
+		float spot = saturate((cone - light.SpotAngles.x) * light.SpotAngles.y);
+		weight *= spot * spot;
+	}
+	if (kind == LIGHT_TYPE_RECT) weight *= saturate(cone);
+	return -L * weight;
+}
+#else
+Texture3D<float4> InnerLighting;
+Texture3D<float4> OuterLighting;
+SamplerState VolumeSampler;
 float3 MeasureLight(float4 Point)
 {
 	float3 InnerUV = (Point.xyz - View.TranslucencyLightingVolumeMin[0].xyz) * View.TranslucencyLightingVolumeInvSize[0].xyz;
@@ -34,18 +68,42 @@ float3 MeasureLight(float4 Point)
 	return -(ToLight + 2.0 * Point.w * Sky);
 }
 
+#endif
+
 [numthreads(64, 1, 1)]
-void MainCS(uint3 Id : SV_DispatchThreadID)
+void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane : SV_GroupIndex)
 {
+#if VRM_DIRECT_LIGHTS
+	uint i = Group.x;
+	uint base = 5*i;
+	float4 high = Points[base];
+	FDFVector3 origin = MakeDFVector3(high.xyz, Points[base+4].xyz);
+	float3 ray = 0;
+	[loop]
+	for (uint j = Lane; j < LightCount; j += 64)
+		ray += DirectRay(ActiveLights[j], origin, uint(high.w));
+	RaySums[Lane] = ray;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll]
+	for (uint stride = 32; stride > 0; stride >>= 1)
+	{
+		if (Lane < stride) RaySums[Lane] += RaySums[Lane + stride];
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Lane != 0) return;
+	ray = RaySums[0];
+#else
 	uint i = Id.x;
 	if (i >= PointCount) return;
-	float3 ray = MeasureLight(Points[4*i]);
+	uint base = 4*i;
+	float3 ray = MeasureLight(Points[base]);
+#endif
 	Results[i] = float4(ray, 0);
 
 	// Match the component's world rotation, including yaw retention near the poles.
-	float4 offset = Points[4*i+1];
-	float4 aim = Points[4*i+2];
-	float4 settings = Points[4*i+3]; // max pitch, interpolation weight, fallback yaw, previous index
+	float4 offset = Points[base+1];
+	float4 aim = Points[base+2];
+	float4 settings = Points[base+3]; // max pitch, interpolation weight, fallback yaw, previous index
 	int prev = int(settings.w);
 	float2 state = float2(settings.z, 0);
 	if (prev >= 0) state = Previous[2*prev+1].xy;

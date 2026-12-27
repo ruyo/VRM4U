@@ -17,7 +17,7 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorld
 
 ### 光方向への追従を切り替える
 
-UE 5.6〜5.9 で [Vrm Light Direction](LightDirection.md) の子にすると、**Use GPU Light Direction**（既定オン）が使えます。オンでは GPU に保持した前回の光方向で影を描きます。オフではキャプチャ自身の Transform で描きます。どちらでもマテリアルと Custom ノードは共通です。カメラカット時は直前の方向を維持し、次の測定結果を補間なしで反映します。
+UE 5.6〜5.9 で [Vrm Light Direction](LightDirection.md) の子にすると、**Use GPU Light Direction**（既定オン）が使えます。オンでは親の **Light Source** が **TLV**（既定）なら前回の光方向を、**Direct Lights** ならその描画で求めた直接光の方向を使います。照明の変化に即座に追従させる場合は **Direct Lights** と **Rotation Speed = 0** を選びます。オフではキャプチャ自身の Transform で描きます。どちらでもマテリアルと Custom ノードは共通です。カメラカット時は最初の測定結果を補間なしで反映します。
 
 ### 近くの面だけに影を落とす
 

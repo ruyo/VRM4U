@@ -18,6 +18,9 @@
 
 #if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "VrmLightDirectionComponent.h"
+#if VRM_MESH_SHADOW_GPU_LIGHT
+#include "VrmLightDirectionSample.h"
+#endif
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "RHITextureReference.h"
@@ -144,6 +147,7 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 		TWeakObjectPtr<UVrmMeshShadowCaptureComponent> Component;
 		TWeakObjectPtr<USkinnedMeshComponent> LastMesh;
 		VrmMeshShadowCapture::FSlotCache Slots;
+		bool bAwaitingDirectLights = false;
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Retry = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
 	};
 	TArray<FEntry> Entries;
@@ -167,10 +171,10 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 	}
 
 #if VRM_MESH_SHADOW_GPU_LIGHT
-	static void BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
+	static bool BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
 		VrmMeshShadowCapture::FRequest& Request)
 	{
-		if (!Capture.bUseGPULightDirection) return;
+		if (!Capture.bUseGPULightDirection) return false;
 		for (const USceneComponent* Node = &Capture; Node && Node != &Mesh; Node = Node->GetAttachParent())
 		{
 			if (const auto* Light = Cast<UVrmLightDirectionComponent>(Node))
@@ -180,12 +184,14 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 					Request.Light = Light->Sample;
 					Request.Pivot = Light->GetComponentLocation();
 					Request.PivotRotation = Light->GetComponentQuat();
+					return Request.Light && Light->LightSource == EVrmLightDirectionSource::DirectLights;
 				}
-				return;
+				break;
 			}
 			// Replacing the ancestor rotation is valid only for a rigid chain.
-			if (Node->IsUsingAbsoluteRotation() || Node->IsUsingAbsoluteLocation()) return;
+			if (Node->IsUsingAbsoluteRotation() || Node->IsUsingAbsoluteLocation()) break;
 		}
+		return false;
 	}
 #endif
 
@@ -222,6 +228,11 @@ public:
 	virtual void BeginRenderViewFamily(FSceneViewFamily& Family) override
 	{
 		if (!Family.Scene || Family.Views.IsEmpty() || Family.EngineShowFlags.HitProxies) return;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		const bool bHasDirectLights = FVrmLightDirectionSample::HasDirectMeasurement(Family);
+#else
+		const bool bHasDirectLights = false;
+#endif
 		for (FEntry& Entry : Entries)
 		{
 			auto* C = Entry.Component.Get();
@@ -235,7 +246,8 @@ public:
 				Parent->IsVisible() && C->FarPlane > C->NearPlane && C->OrthoWidth > 0;
 			const bool bRetry = Entry.Retry->Exchange(false);
 			// Reparenting an intermediate component does not notify the capture itself.
-			const bool bForce = C->bRequested || Entry.LastMesh.Get() != Parent || bRetry;
+			const bool bForce = C->bRequested || Entry.LastMesh.Get() != Parent || bRetry ||
+				(Entry.bAwaitingDirectLights && bHasDirectLights);
 			if (!bForce)
 			{
 				if (!bValid && !C->bHasCapture) continue;
@@ -246,11 +258,13 @@ public:
 			VrmMeshShadowCapture::FRequest Request;
 			// A clear request also needs a retry if this family skips its base pass.
 			Request.Retry = Entry.Retry;
+			Entry.bAwaitingDirectLights = false;
 			if (bValid)
 			{
 				VrmMeshShadowCapture::BuildRequest(*Parent, *C, Entry.Slots, Request);
 #if VRM_MESH_SHADOW_GPU_LIGHT
-				BindLight(*C, *Parent, Request);
+				// An auxiliary capture can run before the primary view has sampled this frame's lights.
+				Entry.bAwaitingDirectLights = BindLight(*C, *Parent, Request) && !bHasDirectLights;
 #endif
 			}
 			auto* Depth = C->ShadowDepth->GameThread_GetRenderTargetResource();
