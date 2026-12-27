@@ -4,6 +4,11 @@
 
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 #include "VrmLightDirectionComponent.h"
+#include "VrmMeshShadowCaptureComponent.h"
+#include "AssetCompilingManager.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "ShaderCompiler.h"
 #include "CanvasTypes.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/Engine.h"
@@ -71,7 +76,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	{
 		Sensor->TickComponent(1.f / 60.f, LEVELTICK_All, &Sensor->PrimaryComponentTick);
 	};
-	auto Draw = [&](bool bMain = true)
+	auto Draw = [&](bool bMain = true, bool bCut = false)
 	{
 		World->SendAllEndOfFrameUpdates();
 		auto* Target = RT->GameThread_GetRenderTargetResource();
@@ -84,6 +89,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 		Family.SetScreenPercentageInterface(new FLegacyScreenPercentageDriver(Family, 1.f));
 		FSceneViewInitOptions Options;
 		Options.ViewFamily = &Family;
+		Options.bInCameraCut = bCut;
 		Options.SetViewRectangle(FIntRect(0, 0, 256, 256));
 		Options.SceneViewStateInterface = State.GetReference();
 		Options.ViewOrigin = Camera;
@@ -138,6 +144,120 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	TestTrue(TEXT("Equal lights bisect the angle"), DrawUntil([&] { return A->LightDirection.Equals(Diagonal, .02); }));
 	Second->SetWorldLocation(FVector(-200, 0, 0));
 	TestTrue(TEXT("Opposite lights cancel"), DrawUntil([&] { return !A->bHasLightDirection; }));
+
+	// Keep this sensor unticked. Its CPU transform stays at +X while GPU-driven captures rotate.
+	Second->SetIntensity(0);
+	Light->SetCastShadows(false);
+	auto* Asset = LoadObject<USkeletalMesh>(nullptr, TEXT("/VRM4U/Util/BaseCharacter/Mesh/SK_VRoidSimple.SK_VRoidSimple"));
+	if (!TestNotNull(TEXT("MeshShadow test asset"), Asset)) return false;
+	FAssetCompilingManager::Get().FinishAllCompilation();
+	auto* MeshActor = World->SpawnActor<AActor>();
+	auto* Mesh = NewObject<USkeletalMeshComponent>(MeshActor);
+	MeshActor->SetRootComponent(Mesh);
+	Mesh->SetSkinnedAssetAndUpdate(Asset);
+	Mesh->SetCastShadow(false);
+	Mesh->RegisterComponent();
+	Mesh->SetWorldLocation(-Asset->GetBounds().Origin);
+	auto* Sensor = NewObject<UVrmLightDirectionComponent>(MeshActor);
+	Sensor->SetupAttachment(Mesh);
+	Sensor->SetRelativeLocation(Asset->GetBounds().Origin);
+	Sensor->RotationSpeed = 0;
+	Sensor->SkyLightWeight = 0;
+	Sensor->RegisterComponent();
+
+	auto MakeShadow = [&](EVrmMeshShadowCaptureMaterialMode Mode)
+	{
+		auto* C = NewObject<UVrmMeshShadowCaptureComponent>(MeshActor);
+		C->SetupAttachment(Sensor);
+		C->SetRelativeLocation(FVector(-300, 0, 0));
+		C->OrthoWidth = Asset->GetBounds().SphereRadius * 2;
+		C->FarPlane = 600;
+		C->Resolution = 256;
+		C->MaterialMode = Mode;
+		C->RegisterComponent();
+		return C;
+	};
+	auto* Original = MakeShadow(EVrmMeshShadowCaptureMaterialMode::ParentMaterials);
+	auto* BuiltIn = MakeShadow(EVrmMeshShadowCaptureMaterialMode::Dedicated);
+	TestTrue(TEXT("GPU tracking is the default"), Original->bUseGPULightDirection);
+	auto Capture = [&](bool bCut = false)
+	{
+		// All simulated frames run inside one automation tick.
+		Original->CaptureShadow();
+		BuiltIn->CaptureShadow();
+		Draw(true, bCut);
+	};
+	auto Read = [](UTextureRenderTarget2D* Target)
+	{
+		TArray<FLinearColor> Pixels;
+		FReadSurfaceDataFlags Flags(RCM_MinMax);
+		Flags.SetLinearToGamma(false);
+		Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(Pixels, Flags);
+		return Pixels;
+	};
+	auto Check = [&](UVrmMeshShadowCaptureComponent* C, FVector Expected)
+	{
+		const auto Rows = Read(C->ShadowProjectionData);
+		if (!TestTrue(TEXT("Projection is populated"), Rows.Num() >= 10 && Rows[0].R == 1)) return 0;
+		const FVector Ray(Rows[9].R, Rows[9].G, Rows[9].B);
+		const FVector Origin(Rows[7].R + Rows[8].R, Rows[7].G + Rows[8].G, Rows[7].B + Rows[8].B);
+		TestTrue(FString::Printf(TEXT("Shadow direction %s matches %s"), *Ray.ToString(), *Expected.ToString()), Ray.Equals(Expected, .025));
+		TestTrue(TEXT("Projector rotates around its sensor"), Origin.Equals(-Ray * 300, .01));
+		int32 Area = 0;
+		for (const auto& Pixel : Read(C->ShadowDepth))
+			if (Pixel.R > 0 && Pixel.R < 1) ++Area;
+		TestTrue(TEXT("Nonempty shadow depth"), Area > 0);
+		return Area;
+	};
+
+	for (int32 I = 0; I < 3; ++I)
+	{
+		Capture();
+		if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+	}
+	const FVector X(-1, 0, 0), Y(0, -1, 0);
+	const int32 MeshX = Check(Original, X);
+	const int32 SimpleX = Check(BuiltIn, X);
+	Sensor->RotationSpeed = A->RotationSpeed = .1f;
+	Light->SetWorldLocation(FVector(0, 200, 0));
+	Capture(true);
+	Check(Original, X);
+	Check(BuiltIn, X);
+	Capture();
+	TestTrue(TEXT("Mesh materials change on first post-cut sample"), Check(Original, Y) != MeshX);
+	TestTrue(TEXT("Built-in changes on first post-cut sample"), Check(BuiltIn, Y) != SimpleX);
+	TestTrue(TEXT("CPU cut resets interpolation too"), DrawUntil([&] { return A->GetForwardVector().Y < -.98; }));
+	Original->bUseGPULightDirection = false;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Capture();
+	Capture();
+	Check(Original, FVector::ForwardVector);
+	Check(BuiltIn, Y); // Slow interpolation resumes after the first sample.
+	Original->bUseGPULightDirection = true;
+	Sensor->RotationSpeed = 0;
+	Sensor->MinElevation = 30;
+	Capture();
+	Capture();
+	Check(Original, FVector(-FMath::Sqrt(.75), 0, -.5));
+	TestTrue(TEXT("GPU projection leaves transform alone"), Sensor->GetForwardVector().Equals(FVector::ForwardVector));
+
+	// A moving pivot and the lagging CPU rotation must not move the GPU rig twice.
+	Light->SetIntensity(0);
+	Sensor->RotationOffset = FRotator(0, 15, 0);
+	Sensor->FallbackRotation = FRotator(-25, 30, 5);
+	Sensor->SetWorldRotation(FRotator(-15, 120, 0));
+	Original->SetRelativeLocationAndRotation(FVector(-300, 8, 2), FRotator(5, 0, 0));
+	Capture();
+	Sensor->SetWorldLocation(FVector(10, -12, 4));
+	Capture();
+	const auto Rows = Read(Original->ShadowProjectionData);
+	if (!TestTrue(TEXT("Fallback projection"), Rows.Num() >= 10 && Rows[0].R == 1)) return false;
+	const FQuat Fallback = Sensor->FallbackRotation.Quaternion() * Sensor->RotationOffset.Quaternion();
+	const FVector ExpectedOrigin = Sensor->GetComponentLocation() + Fallback.RotateVector(Original->GetRelativeLocation());
+	const FVector ExpectedRay = (Fallback * Original->GetRelativeRotation().Quaternion()).GetForwardVector();
+	TestTrue(TEXT("Current pivot and child offset"), ExpectedOrigin.Equals(
+		FVector(Rows[7].R + Rows[8].R, Rows[7].G + Rows[8].G, Rows[7].B + Rows[8].B), .01));
+	TestTrue(TEXT("Fallback and child rotation"), ExpectedRay.Equals(FVector(Rows[9].R, Rows[9].G, Rows[9].B), .001));
 	return true;
 }
 #endif

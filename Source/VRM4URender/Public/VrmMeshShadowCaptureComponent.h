@@ -30,6 +30,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mesh Shadow Capture")
 	bool bEnabled = true;
 
+	/** Use the previous GPU light sample when attached below a Vrm Light Direction component (UE 5.6-5.9).
+	 * Disable to project from the scene component transform, including its CPU readback latency. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mesh Shadow Capture", meta=(DisplayName="Use GPU Light Direction"))
+	bool bUseGPULightDirection = true;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mesh Shadow Capture", meta=(ClampMin="0.01", Units="cm"))
 	float OrthoWidth = 35.f;
 

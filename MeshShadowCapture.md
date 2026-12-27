@@ -15,6 +15,10 @@ UE 5.4 以降の Windows / D3D12 / SM6 を対象とします。ライトや追�
 return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorldPosition), NormalWS, BiasCm, true, 0, MaxShadowDistance, ShadowFadeDistance, Parameters.CameraVector, ViewFadeStrength);
 ```
 
+### 光方向への追従を切り替える
+
+UE 5.6〜5.9 で [Vrm Light Direction](LightDirection.md) の子にすると、**Use GPU Light Direction**（既定オン）が使えます。オンでは GPU に保持した前回の光方向で影を描きます。オフではキャプチャ自身の Transform で描きます。どちらでもマテリアルと Custom ノードは共通です。カメラカット時は直前の方向を維持し、次の測定結果を補間なしで反映します。
+
 ### 近くの面だけに影を落とす
 
 距離は、深度マップに記録された一番手前の面から影を受ける位置まで、投影方向に沿って測ります。前髪だけを対象にするときは Material Slots で前髪を選んでください。キャプチャの Near Plane と Far Plane の範囲内で有効です。

@@ -1,18 +1,19 @@
 // Sample both cascades of the existing translucency lighting volume, one thread per component.
 #include "/Engine/Private/Common.ush"
 
+#include "/Engine/Private/Quaternion.ush"
+
 Texture3D<float4> InnerLighting;
 Texture3D<float4> OuterLighting;
 SamplerState VolumeSampler;
 StructuredBuffer<float4> Points;
+StructuredBuffer<float4> Previous;
+RWStructuredBuffer<float4> Rotations;
 RWStructuredBuffer<float4> Results;
 uint PointCount;
 
-[numthreads(64, 1, 1)]
-void MainCS(uint3 Id : SV_DispatchThreadID)
+float3 MeasureLight(float4 Point)
 {
-	if (Id.x >= PointCount) return;
-	float4 Point = Points[Id.x];
 	float3 InnerUV = (Point.xyz - View.TranslucencyLightingVolumeMin[0].xyz) * View.TranslucencyLightingVolumeInvSize[0].xyz;
 	float3 OuterUV = (Point.xyz - View.TranslucencyLightingVolumeMin[1].xyz) * View.TranslucencyLightingVolumeInvSize[1].xyz;
 	float3 SH;
@@ -21,10 +22,7 @@ void MainCS(uint3 Id : SV_DispatchThreadID)
 	else if (all(OuterUV >= 0) && all(OuterUV <= 1))
 		SH = OuterLighting.SampleLevel(VolumeSampler, OuterUV, 0).xyz;
 	else
-	{
-		Results[Id.x] = 0;
-		return;
-	}
+		return 0;
 
 	// First-order real SH basis in SHCommon.ush. This vector points toward the source.
 	float3 ToLight = float3(-SH.z, -SH.x, SH.y) / 0.48860251;
@@ -33,5 +31,36 @@ void MainCS(uint3 Id : SV_DispatchThreadID)
 		+ View.SkyIrradianceEnvironmentMap[1].xyz * Weight.g
 		+ View.SkyIrradianceEnvironmentMap[2].xyz * Weight.b;
 	// Difference between opposite normals cancels the constant and second-order sky terms.
-	Results[Id.x] = float4(-(ToLight + 2.0 * Point.w * Sky), 0);
+	return -(ToLight + 2.0 * Point.w * Sky);
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+	uint i = Id.x;
+	if (i >= PointCount) return;
+	float3 ray = MeasureLight(Points[4*i]);
+	Results[i] = float4(ray, 0);
+
+	// Match the component's world rotation, including yaw retention near the poles.
+	float4 offset = Points[4*i+1];
+	float4 aim = Points[4*i+2];
+	float4 settings = Points[4*i+3]; // max pitch, interpolation weight, fallback yaw, previous index
+	int prev = int(settings.w);
+	float2 state = float2(settings.z, 0);
+	if (prev >= 0) state = Previous[2*prev+1].xy;
+	bool valid = dot(ray, ray) > 1.e-8 && all(isfinite(ray));
+	if (valid)
+	{
+		float3 d = normalize(ray);
+		if (dot(d.xy, d.xy) > 1.e-4) state.x = atan2(d.y, d.x);
+		float pitch = min(atan2(d.z, length(d.xy)), settings.x);
+		aim = QuatMultiply(QuatFromAxisAngle(float3(0,0,1), state.x),
+			QuatFromAxisAngle(float3(0,-1,0), pitch));
+	}
+	float4 q = QuatMultiply(aim, offset);
+	if (prev >= 0 && state.y > 0 && settings.y < 1)
+		q = QuatSlerpPrecise(Previous[2*prev], q, settings.y);
+	Rotations[2*i] = normalize(q);
+	Rotations[2*i+1] = float4(state.x, valid ? 1 : state.y, 0, 0);
 }

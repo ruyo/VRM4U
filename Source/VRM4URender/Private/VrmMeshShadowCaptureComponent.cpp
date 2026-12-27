@@ -17,6 +17,7 @@
 #include "TextureResource.h"
 
 #if !UE_VERSION_OLDER_THAN(5, 4, 0)
+#include "VrmLightDirectionComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "RHITextureReference.h"
@@ -165,6 +166,29 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 		return nullptr;
 	}
 
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	static void BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
+		VrmMeshShadowCapture::FRequest& Request)
+	{
+		if (!Capture.bUseGPULightDirection) return;
+		for (const USceneComponent* Node = &Capture; Node && Node != &Mesh; Node = Node->GetAttachParent())
+		{
+			if (const auto* Light = Cast<UVrmLightDirectionComponent>(Node))
+			{
+				if (Light->IsComponentTickEnabled())
+				{
+					Request.Light = Light->Sample;
+					Request.Pivot = Light->GetComponentLocation();
+					Request.PivotRotation = Light->GetComponentQuat();
+				}
+				return;
+			}
+			// Replacing the ancestor rotation is valid only for a rigid chain.
+			if (Node->IsUsingAbsoluteRotation() || Node->IsUsingAbsoluteLocation()) return;
+		}
+	}
+#endif
+
 public:
 	FVrmMeshShadowCaptureExtension(const FAutoRegister& AutoReg, UWorld* World) : FWorldSceneViewExtension(AutoReg, World) {}
 
@@ -223,7 +247,12 @@ public:
 			// A clear request also needs a retry if this family skips its base pass.
 			Request.Retry = Entry.Retry;
 			if (bValid)
+			{
 				VrmMeshShadowCapture::BuildRequest(*Parent, *C, Entry.Slots, Request);
+#if VRM_MESH_SHADOW_GPU_LIGHT
+				BindLight(*C, *Parent, Request);
+#endif
+			}
 			auto* Depth = C->ShadowDepth->GameThread_GetRenderTargetResource();
 			auto* Meta = C->ShadowProjectionData->GameThread_GetRenderTargetResource();
 			if (!Depth || !Meta) continue;

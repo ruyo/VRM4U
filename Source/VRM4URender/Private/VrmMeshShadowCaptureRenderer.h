@@ -3,6 +3,8 @@
 #include "Misc/EngineVersionComparison.h"
 
 #if !UE_VERSION_OLDER_THAN(5, 4, 0)
+#define VRM_MESH_SHADOW_GPU_LIGHT (!UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0))
+
 #include "PrimitiveComponentId.h"
 #include "RenderGraphFwd.h"
 #include "RHIResources.h"
@@ -11,6 +13,7 @@ class FSceneView;
 class FPrimitiveSceneProxy;
 class FSkeletalMeshObject;
 class FMaterialRenderProxy;
+struct FVrmLightDirectionSample;
 
 namespace VrmMeshShadowCapture
 {
@@ -36,6 +39,11 @@ namespace VrmMeshShadowCapture
 		const FSkeletalMeshObject* MeshObject = nullptr;
 #endif
 		FTransform Projector;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		TSharedPtr<FVrmLightDirectionSample, ESPMode::ThreadSafe> Light;
+		FVector Pivot = FVector::ZeroVector;
+		FQuat PivotRotation = FQuat::Identity;
+#endif
 		float Width = 35;
 		float Near = 0;
 		float Far = 60;

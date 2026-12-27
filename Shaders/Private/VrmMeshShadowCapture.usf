@@ -5,7 +5,7 @@
 
 Buffer<float2> VrmUVs;
 uint VrmUVStride;
-float4x4 TranslatedToShadow;
+#include "VrmMeshShadowProjection.ush"
 Texture2D VrmOpacity;
 SamplerState VrmOpacitySampler;
 float TranslucentThreshold;
@@ -37,7 +37,7 @@ void MeshShadowCaptureVS(FVertexFactoryInput Input,
 #else
 	float3 p = VertexFactoryGetInstanceSpacePosition(Input, Factory);
 #endif
-	float4 shadow = mul(float4(p, 1), TranslatedToShadow);
+	float4 shadow = VrmProjectCaster(p);
 	position = float4(shadow.xy * float2(2, -2) + float2(-1, 1), shadow.z, 1);
 	// The default surface material need not use UV0. Fetch it independently of material interpolators.
 #if VRM_SHADOW_EXPLICIT_VERTEX_ID

@@ -1,0 +1,22 @@
+// Matrix input is either the full CPU projection or the transform to pivot-relative world space.
+float4x4 TranslatedToShadow;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+Texture2D<float4> VrmProjection;
+float4 VrmPivotBias;
+#endif
+
+float4 VrmProjectCaster(float3 position)
+{
+	float4 p = mul(float4(position, 1), TranslatedToShadow);
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	[branch]
+	if (VrmPivotBias.w > 0)
+	{
+		// The pivot's projected coordinates are invariant under a rotation of the entire rig.
+		p = p.x * VrmProjection.Load(int3(3,0,0))
+			+ p.y * VrmProjection.Load(int3(4,0,0))
+			+ p.z * VrmProjection.Load(int3(5,0,0)) + VrmPivotBias;
+	}
+#endif
+	return p;
+}

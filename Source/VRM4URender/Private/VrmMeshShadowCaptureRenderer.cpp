@@ -3,6 +3,10 @@
 
 #if !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "VrmShadowAtlas.h"
+#if VRM_MESH_SHADOW_GPU_LIGHT
+#include "VrmLightDirectionSample.h"
+#include "PixelShaderUtils.h"
+#endif
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalRenderResources.h"
 #include "InstanceCulling/InstanceCullingContext.h"
@@ -36,9 +40,18 @@ struct FBuiltInData
 	FTextureRHIRef Mask;
 };
 
-struct FMaterialElement : FMeshMaterialShaderElementData
+struct FVertexProjection
 {
 	FMatrix44f Matrix;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	FVector4f PivotBias = FVector4f(0,0,0,0);
+	FRHITexture* Texture = nullptr;
+#endif
+};
+
+struct FMaterialElement : FMeshMaterialShaderElementData
+{
+	FVertexProjection Projection;
 	float Threshold;
 	const FBuiltInData* BuiltIn;
 };
@@ -51,6 +64,10 @@ public:
 	FVrmCasterShader(const FMeshMaterialShaderType::CompiledShaderInitializerType& Init) : FMeshMaterialShader(Init)
 	{
 		Matrix.Bind(Init.ParameterMap, TEXT("TranslatedToShadow"));
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		ProjectionTexture.Bind(Init.ParameterMap, TEXT("VrmProjection"));
+		PivotBias.Bind(Init.ParameterMap, TEXT("VrmPivotBias"));
+#endif
 		Threshold.Bind(Init.ParameterMap, TEXT("TranslucentThreshold"));
 		UVs.Bind(Init.ParameterMap, TEXT("VrmUVs"));
 		UVStride.Bind(Init.ParameterMap, TEXT("VrmUVStride"));
@@ -75,6 +92,7 @@ public:
 	{
 		FMeshMaterialShader::ModifyCompilationEnvironment(P, Env);
 		Env.SetDefine(TEXT("SCENE_TEXTURES_DISABLED"), 1);
+		Env.SetDefine(TEXT("VRM_MESH_SHADOW_GPU_LIGHT"), static_cast<int32>(VRM_MESH_SHADOW_GPU_LIGHT));
 		Env.SetDefine(TEXT("VRM_SHADOW_LEGACY_LOCAL_POSITION"), static_cast<int32>(UE_VERSION_OLDER_THAN(5, 5, 0)));
 	}
 
@@ -83,7 +101,11 @@ public:
 		FMeshDrawSingleShaderBindings& OutBindings) const
 	{
 		FMeshMaterialShader::GetShaderBindings(Scene, Level, Proxy, MaterialProxy, Material, Data, OutBindings);
-		if (Matrix.IsBound()) OutBindings.Add(Matrix, Data.Matrix);
+		if (Matrix.IsBound()) OutBindings.Add(Matrix, Data.Projection.Matrix);
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		if (ProjectionTexture.IsBound()) OutBindings.Add(ProjectionTexture, Data.Projection.Texture);
+		if (PivotBias.IsBound()) OutBindings.Add(PivotBias, Data.Projection.PivotBias);
+#endif
 		if (Threshold.IsBound()) OutBindings.Add(Threshold, Data.Threshold);
 		if (const FBuiltInData* BuiltIn = Data.BuiltIn)
 		{
@@ -96,6 +118,10 @@ public:
 
 private:
 	LAYOUT_FIELD(FShaderParameter, Matrix);
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	LAYOUT_FIELD(FShaderResourceParameter, ProjectionTexture);
+	LAYOUT_FIELD(FShaderParameter, PivotBias);
+#endif
 	LAYOUT_FIELD(FShaderParameter, Threshold);
 	LAYOUT_FIELD(FShaderResourceParameter, UVs);
 	LAYOUT_FIELD(FShaderParameter, UVStride);
@@ -148,9 +174,9 @@ IMPLEMENT_MATERIAL_SHADER_TYPE(, FVrmBuiltInPS, TEXT("/VRM4UShaders/Private/VrmM
 class FMaterialProcessor final : public FMeshPassProcessor
 {
 public:
-	FMaterialProcessor(const FSceneView& View, FMeshPassDrawListContext* Context, FMatrix44f InMatrix, float InThreshold, TAtomic<bool>& InRetry)
+	FMaterialProcessor(const FSceneView& View, FMeshPassDrawListContext* Context, const FVertexProjection& InProjection, float InThreshold, TAtomic<bool>& InRetry)
 		: FMeshPassProcessor(EMeshPass::Num, View.Family->Scene->GetRenderScene(), View.GetFeatureLevel(), &View, Context)
-		, Matrix(InMatrix), Threshold(InThreshold), Retry(InRetry) {}
+		, Projection(InProjection), Threshold(InThreshold), Retry(InRetry) {}
 
 	virtual void AddMeshBatch(const FMeshBatch& Batch, uint64 Mask, const FPrimitiveSceneProxy* Proxy, int32 StaticId = -1) override
 	{
@@ -188,14 +214,14 @@ private:
 		State.SetDepthStencilState(TStaticDepthStencilState<false, CF_Always>::GetRHI());
 		FMaterialElement Element;
 		Element.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, Proxy, Batch, StaticId, false);
-		Element.Matrix = Matrix;
+		Element.Projection = Projection;
 		Element.BuiltIn = static_cast<const FBuiltInData*>(Batch.Elements[0].UserData);
 		Element.Threshold = Element.BuiltIn && !Element.BuiltIn->Mask ? 0.f : Threshold;
 		BuildMeshDrawCommands(Batch, Mask, Proxy, *Batch.MaterialRenderProxy, *Material, State, Pair,
 			FM_Solid, CM_None, FMeshDrawCommandSortKey::Default, EMeshPassFeatures::Default, Element);
 	}
 
-	FMatrix44f Matrix;
+	FVertexProjection Projection;
 	float Threshold;
 	TAtomic<bool>& Retry;
 };
@@ -204,6 +230,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FMaterialPassParameters, )
 	SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneUniformParameters, Scene)
 	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FInstanceCullingGlobalUniforms, InstanceCulling)
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	RDG_TEXTURE_ACCESS(ProjectionInput, ERHIAccess::SRVGraphics)
+#endif
 	RENDER_TARGET_BINDING_SLOTS()
 END_SHADER_PARAMETER_STRUCT()
 
@@ -216,22 +245,85 @@ static ERenderTargetLoadAction ClearOnLoad(FRDGBuilder& Graph, FRDGTextureRef Ta
 	return ERenderTargetLoadAction::ELoad;
 }
 
+#if VRM_MESH_SHADOW_GPU_LIGHT
+class FLightProjectionPS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FLightProjectionPS);
+	SHADER_USE_PARAMETER_STRUCT(FLightProjectionPS, FGlobalShader);
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Rotations)
+		SHADER_PARAMETER(uint32, RotationIndex)
+		SHADER_PARAMETER(FVector4f, ChildRotation)
+		SHADER_PARAMETER(FVector3f, ChildOffset)
+		SHADER_PARAMETER(FVector3f, PivotHigh)
+		SHADER_PARAMETER(FVector3f, PivotLow)
+		SHADER_PARAMETER(FVector4f, ProjectionParams)
+		SHADER_PARAMETER(FVector2f, TargetSize)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& P)
+	{
+		return IsPCPlatform(P.Platform) && IsFeatureLevelSupported(P.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FLightProjectionPS, "/VRM4UShaders/Private/VrmMeshShadowProjection.usf", "WriteProjectionPS", SF_Pixel);
+
+static void WriteLightProjection(FRDGBuilder& Graph, FRDGTextureRef Depth, FRDGTextureRef Meta, const FRequest& Request)
+{
+	auto* P = Graph.AllocParameters<FLightProjectionPS::FParameters>();
+	P->Rotations = Graph.CreateSRV(Graph.RegisterExternalBuffer(Request.Light->Rotations));
+	P->RotationIndex = Request.Light->Index;
+	// Undo the CPU sensor rotation, retaining the current bone position, scale and all child offsets.
+	const FQuat Inverse = Request.PivotRotation.Inverse();
+	const FQuat4f Child(Inverse * Request.Projector.GetRotation());
+	P->ChildRotation = FVector4f(Child.X, Child.Y, Child.Z, Child.W);
+	P->ChildOffset = FVector3f(Inverse.RotateVector(Request.Projector.GetLocation() - Request.Pivot));
+	P->PivotHigh = FVector3f(Request.Pivot);
+	P->PivotLow = FVector3f(Request.Pivot - FVector(P->PivotHigh));
+	const float Range = Request.Far - Request.Near;
+	P->ProjectionParams = FVector4f(1.f / Request.Width, 1.f / Range, Request.Far / Range, Request.Quality);
+	P->TargetSize = FVector2f(Depth->Desc.Extent.X, Depth->Desc.Extent.Y);
+	P->RenderTargets[0] = FRenderTargetBinding(Meta, ClearOnLoad(Graph, Meta));
+	auto* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+	TShaderMapRef<FLightProjectionPS> Shader(ShaderMap);
+	FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("VRM.MeshShadowCapture.LightProjection"), Shader, P,
+		FIntRect(0, 0, VrmShadowAtlas::Columns, 1));
+}
+#endif
+
 static void DrawMaterials(FRDGBuilder& Graph, const FSceneView& View, FRDGTextureRef Depth,
-	const FPrimitiveSceneProxy* Proxy, const FRequest& Request, const FMatrix& RelativeToShadow, TArray<FMeshBatch>&& Batches)
+	const FPrimitiveSceneProxy* Proxy, const FRequest& Request, const FMatrix& RelativeToShadow,
+	FRDGTextureRef LightProjection, TArray<FMeshBatch>&& Batches)
 {
 	auto* Params = Graph.AllocParameters<FMaterialPassParameters>();
 	Params->View = View.ViewUniformBuffer;
 	Params->Scene = GetSceneUniformBufferRef(Graph, View);
 	Params->InstanceCulling = FInstanceCullingContext::CreateDummyInstanceCullingUniformBuffer(Graph);
 	Params->RenderTargets[0] = FRenderTargetBinding(Depth, ClearOnLoad(Graph, Depth));
-	// Built-in captures work in mesh space to preserve precision far from the main camera.
-	const FMatrix44f Matrix(Request.bMaterialPass
-		? FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Request.Projector.GetLocation()) * RelativeToShadow
-		: Proxy->GetLocalToWorld() * FTranslationMatrix(-Request.Projector.GetLocation()) * RelativeToShadow);
-	const FIntRect Rect(FIntPoint::ZeroValue, Depth->Desc.Extent);
-	auto BuildPass = [&View, Proxy, Matrix, Threshold = Request.Threshold, Retry = Request.Retry, Batches = MoveTemp(Batches)](FDynamicPassMeshDrawListContext* Context)
+	FVertexProjection Projection;
+	FVector Origin = Request.Projector.GetLocation();
+	FMatrix Transform = RelativeToShadow;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+	Projection.Texture = GBlackTexture->TextureRHI.GetReference();
+	if (LightProjection)
 	{
-		FMaterialProcessor Processor(View, Context, Matrix, Threshold, *Retry);
+		WriteLightProjection(Graph, Depth, LightProjection, Request);
+		Params->ProjectionInput = LightProjection;
+		Projection.Texture = Request.Metadata.GetReference();
+		Projection.PivotBias = FVector4f(RelativeToShadow.TransformPosition(Request.Pivot - Origin));
+		Origin = Request.Pivot;
+		Transform = FMatrix::Identity;
+	}
+#endif
+	// Built-in captures work in mesh space to preserve precision far from the main camera.
+	Projection.Matrix = FMatrix44f(Request.bMaterialPass
+		? FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation() - Origin) * Transform
+		: Proxy->GetLocalToWorld() * FTranslationMatrix(-Origin) * Transform);
+	const FIntRect Rect(FIntPoint::ZeroValue, Depth->Desc.Extent);
+	auto BuildPass = [&View, Proxy, Projection, Threshold = Request.Threshold, Retry = Request.Retry, Batches = MoveTemp(Batches)](FDynamicPassMeshDrawListContext* Context)
+	{
+		FMaterialProcessor Processor(View, Context, Projection, Threshold, *Retry);
 		for (const FMeshBatch& Batch : Batches)
 			Processor.AddMeshBatch(Batch, ~0ull, Proxy);
 	};
@@ -298,7 +390,7 @@ struct FParentMesh
 using FParentMeshes = TMap<FPrimitiveComponentId, FParentMesh, TInlineSetAllocator<2>>;
 
 static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequest& Request,
-	FRDGTextureRef Depth, const FMatrix& RelativeToShadow, const FParentMesh& Parent)
+	FRDGTextureRef Depth, const FMatrix& RelativeToShadow, FRDGTextureRef LightProjection, const FParentMesh& Parent)
 {
 	if (!Parent.Proxy) return false;
 	const int32 LOD = Parent.LOD;
@@ -363,7 +455,7 @@ static bool DrawSections(FRDGBuilder& Graph, const FSceneView& View, const FRequ
 		}
 	}
 	if (Batches.IsEmpty()) return false;
-	DrawMaterials(Graph, View, Depth, Parent.Proxy, Request, RelativeToShadow, MoveTemp(Batches));
+	DrawMaterials(Graph, View, Depth, Parent.Proxy, Request, RelativeToShadow, LightProjection, MoveTemp(Batches));
 	return true;
 }
 
@@ -402,12 +494,15 @@ static void RenderCapture(FRDGBuilder& Graph, const FSceneView& View, const FReq
 			Parent->Resolve(View.Family->Scene, Request);
 		}
 		const FMatrix Matrix = Projection(Request);
-		bDrawn = DrawSections(Graph, View, Request, Depth, Matrix, *Parent);
-		if (bDrawn)
-		{
+		FRDGTextureRef LightProjection = nullptr;
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		if (Request.Light && Request.Light->Rotations)
+			LightProjection = Meta;
+#endif
+		bDrawn = DrawSections(Graph, View, Request, Depth, Matrix, LightProjection, *Parent);
+		if (bDrawn && !LightProjection)
 			WriteProjection(Graph, Depth, Meta, Request, Matrix);
-		}
-		else if (Request.Retry)
+		if (!bDrawn && Request.Retry)
 		{
 			Request.Retry->Store(true);
 		}

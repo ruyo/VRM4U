@@ -3,7 +3,7 @@
 #include "/Engine/Generated/Material.ush"
 #include "/Engine/Generated/VertexFactory.ush"
 
-float4x4 TranslatedToShadow;
+#include "VrmMeshShadowProjection.ush"
 float TranslucentThreshold;
 
 struct FVrmShadowInterpolants
@@ -23,7 +23,7 @@ void MaterialShadowVS(FVertexFactoryInput Input, out FVrmShadowInterpolants Outp
 		VertexFactoryGetTangentToLocal(Input, Factory));
 	Output.Translated = Output.BeforeWPO + GetMaterialWorldPositionOffset(Params);
 	Output.Factory = VertexFactoryGetInterpolantsVSToPS(Input, Factory, Params);
-	float4 p = mul(float4(Output.Translated, 1), TranslatedToShadow);
+	float4 p = VrmProjectCaster(Output.Translated);
 	Output.Position = float4(p.xy * float2(2,-2) + float2(-1,1), p.z, 1);
 }
 

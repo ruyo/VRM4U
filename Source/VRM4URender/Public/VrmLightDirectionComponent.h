@@ -59,6 +59,7 @@ protected:
 
 private:
 	friend class FVrmLightDirectionExtension;
+	friend class FVrmMeshShadowCaptureExtension;
 	TSharedPtr<FVrmLightDirectionExtension, ESPMode::ThreadSafe> Extension;
 	TSharedPtr<FVrmLightDirectionSample, ESPMode::ThreadSafe> Sample;
 	double LastAzimuth = 0;

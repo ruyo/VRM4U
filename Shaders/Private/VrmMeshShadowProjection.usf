@@ -1,0 +1,35 @@
+// MeshShadow's 10-texel metadata row, shared by caster VS and receiver material.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/Quaternion.ush"
+
+StructuredBuffer<float4> Rotations;
+uint RotationIndex;
+float4 ChildRotation;
+float3 ChildOffset;
+float3 PivotHigh;
+float3 PivotLow;
+float4 ProjectionParams; // inverse width, inverse depth range, far / range, quality
+float2 TargetSize;
+
+float4 WriteProjectionPS(float4 position : SV_Position) : SV_Target0
+{
+	uint i = uint(position.x);
+	if (i == 0) return float4(1,6,0,0);
+	if (i == 1) return float4(0,0,TargetSize);
+	if (i == 2) return float4(0,0,1,1);
+	if (i == 6) return float4(.5,.5,ProjectionParams.z,1);
+
+	float4 parent = Rotations[RotationIndex * 2];
+	if (i == 7 || i == 8)
+	{
+		FDFVector3 origin = DFAdd(MakeDFVector3(PivotHigh, PivotLow), QuatRotateVector(parent, ChildOffset));
+		return i == 7 ? float4(origin.High, ProjectionParams.w) : float4(origin.Low, 0);
+	}
+	float4 q = QuatMultiply(parent, ChildRotation);
+	float3 forward = QuatRotateVector(q, float3(1,0,0));
+	if (i == 9) return float4(forward,0);
+	float3 right = QuatRotateVector(q, float3(0,1,0));
+	float3 up = QuatRotateVector(q, float3(0,0,1));
+	uint axis = i - 3;
+	return float4(right[axis] * ProjectionParams.x, -up[axis] * ProjectionParams.x, -forward[axis] * ProjectionParams.y, 0);
+}
