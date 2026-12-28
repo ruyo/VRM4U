@@ -34,9 +34,57 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0", EditCondition="LightSource == EVrmLightDirectionSource::TLV"))
 	float SkyLightWeight = 1.f;
 
-	/** Exponential response rate per second. Zero snaps to the latest available sample. */
+	/** Exponential response rate per second. Zero snaps to clear signals. Cancellation and darkness still use stabilization. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0"))
 	float RotationSpeed = 10.f;
+
+	/** Hold the last reliable orientation when lights cancel, and slow down near cancellation. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization")
+	bool bStabilizeLightDirection = true;
+
+	/** Hold when the resultant length divided by total light strength is at or below this ratio. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization", meta=(ClampMin="0", ClampMax="1", EditCondition="bStabilizeLightDirection"))
+	float HoldThreshold = 0.05f;
+
+	/** After a hold, wait until the ratio exceeds this value. Set at or below Hold Threshold to disable hysteresis. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization", meta=(ClampMin="0", ClampMax="1", EditCondition="bStabilizeLightDirection"))
+	float HoldReleaseThreshold = 0.08f;
+
+	/** Resume full tracking at this ratio. Set equal to Hold Threshold to skip gradual slowdown. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization", meta=(ClampMin="0", ClampMax="1", EditCondition="bStabilizeLightDirection"))
+	float SlowdownThreshold = 0.30f;
+
+	/** Response rate per second when light disappears. Zero snaps to Fallback Rotation. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization", meta=(ClampMin="0"))
+	float FallbackSpeed = 12.f;
+
+	/** Fraction of MeshShadow removed when opposing lights cancel. Zero disables this fade. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Cancellation Fade", meta=(ClampMin="0", ClampMax="1"))
+	float CancellationFadeStrength = 0.8f;
+
+	/** Start fading as the resultant-to-total light ratio falls below this value. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Cancellation Fade", meta=(ClampMin="0", ClampMax="1", EditCondition="CancellationFadeStrength > 0"))
+	float CancellationFadeStart = 0.25f;
+
+	/** Maximum fade at or below this ratio. At or above Start, the transition becomes a hard cutoff. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Cancellation Fade", meta=(ClampMin="0", ClampMax="1", EditCondition="CancellationFadeStrength > 0"))
+	float CancellationFadeEnd = 0.05f;
+
+	/** Maximum fraction removed from the MeshShadow intensity during rapid turns. Zero disables fading. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", ClampMax="1"))
+	float TurnFadeStrength = 0.75f;
+
+	/** Start fading above this angular speed in degrees per second. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", EditCondition="TurnFadeStrength > 0"))
+	float TurnFadeStart = 180.f;
+
+	/** Reach maximum fade at this angular speed in degrees per second. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", EditCondition="TurnFadeStrength > 0"))
+	float TurnFadeEnd = 720.f;
+
+	/** Seconds to restore full shadow intensity after a maximum fade. Zero restores immediately. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", Units="s", EditCondition="TurnFadeStrength > 0"))
+	float TurnFadeRecovery = 0.2f;
 
 	/** Minimum light-source elevation above the horizon. Use -90 to allow light from below. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="-90", ClampMax="90", Units="deg"))
@@ -75,6 +123,9 @@ private:
 	friend class FVrmMeshShadowCaptureExtension;
 	TSharedPtr<FVrmLightDirectionExtension, ESPMode::ThreadSafe> Extension;
 	TSharedPtr<FVrmLightDirectionSample, ESPMode::ThreadSafe> Sample;
-	double LastAzimuth = 0;
+	// Keep local correction out of the transported orientation.
+	FQuat TrackedAim = FQuat::Identity;
 	bool bReceivedSample = false;
+	float TurnFade = 0.f;
+	float CancellationFade = 0.f;
 };

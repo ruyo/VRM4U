@@ -11,6 +11,7 @@
 #include "ShaderCompiler.h"
 #include "CanvasTypes.h"
 #include "Components/PointLightComponent.h"
+#include "Components/DirectionalLightComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/RectLightComponent.h"
 #include "Engine/Engine.h"
@@ -136,7 +137,11 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	A->RotationOffset = FRotator::ZeroRotator;
 	Light->SetIntensity(0);
 	TestTrue(TEXT("Darkness clears the sample"), DrawUntil([&] { return !A->bHasLightDirection; }));
-	TestTrue(TEXT("Darkness restores fallback"), A->GetComponentQuat().Equals(A->FallbackRotation.Quaternion(), .001));
+	const FQuat BeforeFade = A->GetComponentQuat();
+	const FQuat FallbackAim = A->FallbackRotation.Quaternion();
+	TestFalse(TEXT("Darkness does not snap"), BeforeFade.Equals(FallbackAim, .01));
+	for (int32 I = 0; I < 48; ++I) Tick(A);
+	TestTrue(TEXT("Darkness restores fallback"), A->GetComponentQuat().Equals(FallbackAim, .001));
 
 	// Equal lights at right angles should give a diagonal. Opposed lights should cancel.
 	Light->SetWorldLocation(FVector(200, 0, 0));
@@ -146,6 +151,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	TestTrue(TEXT("Equal lights bisect the angle"), DrawUntil([&] { return A->LightDirection.Equals(Diagonal, .02); }));
 	Second->SetWorldLocation(FVector(-200, 0, 0));
 	TestTrue(TEXT("Opposite lights cancel"), DrawUntil([&] { return !A->bHasLightDirection; }));
+	TestTrue(TEXT("TLV cancellation holds the prior ray"), A->GetForwardVector().Equals(Diagonal, .05));
 
 	// Keep this sensor unticked. Its CPU transform stays at +X while GPU-driven captures rotate.
 	Second->SetIntensity(0);
@@ -253,8 +259,41 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 		Check(Original, Expected);
 		Check(BuiltIn, Expected);
 	};
+	auto CheckFade = [&](float Expected)
+	{
+		for (auto* C : { Original, BuiltIn })
+		{
+			const auto Rows = Read(C->ShadowProjectionData);
+			if (TestTrue(TEXT("Turn fade metadata available"), Rows.Num() >= 10))
+				TestEqual(TEXT("Turn fade matches requested strength"), Rows[8].A, Expected, .003f);
+		}
+	};
 	Probe(X);
+	CheckFade(0);
+	Light->SetWorldLocation(FVector(0, 200, 0));
+	Probe(Y);
+	CheckFade(.75f);
+	for (int32 I = 0; I < 6; ++I) Capture();
+	CheckFade(.375f);
+	for (int32 I = 0; I < 6; ++I) Capture();
+	CheckFade(0);
+	Sensor->TurnFadeStrength = .4f;
+	Sensor->TurnFadeStart = 3600;
+	Sensor->TurnFadeEnd = 7200;
+	Sensor->TurnFadeRecovery = 0;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Probe(X);
+	CheckFade(.2f); // 90 degrees over 1/60 s is midway between the two speeds.
+	Capture();
+	CheckFade(0);
+	Sensor->TurnFadeStrength = 0;
 	Sensor->SetWorldLocation(FVector(0, 50, 0));
+	Capture();
+	CheckFade(0);
+	Sensor->TurnFadeStrength = .75f;
+	Sensor->TurnFadeStart = 180;
+	Sensor->TurnFadeEnd = 720;
+	Sensor->TurnFadeRecovery = .2f;
 	Probe(FVector(-200, 50, 0).GetSafeNormal());
 	Sensor->SetWorldLocation(FVector::ZeroVector);
 	Light->SetWorldLocation(FVector(0, 200, 0));
@@ -268,6 +307,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Sensor->RotationSpeed = .1f;
 	Light->SetWorldLocation(FVector(200, 0, 0));
 	Probe(X, true);
+	CheckFade(0);
 	Light->SetWorldLocation(FVector(0, 200, 0));
 	Probe(X); // Smoothing resumes.
 	Sensor->RotationSpeed = 0;
@@ -312,8 +352,119 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Rect->SetWorldRotation(FRotator(0, 90, 0));
 	Probe(X);
 	Rect->UnregisterComponent();
+
+	// At 200 cm the 100 cd point contributes about 24.92. A lateral sweep
+	// through an opposing directional light used to flip the shadow by ~180 degrees.
+	auto* Sun = NewObject<UDirectionalLightComponent>(World->SpawnActor<AActor>());
+	Sun->SetMobility(EComponentMobility::Movable);
+	Sun->SetIntensity(24.92f);
+	Sun->SetCastShadows(false);
+	Sun->SetWorldRotation(FRotator::ZeroRotator);
+	Sun->RegisterComponent();
+	Sensor->TurnFadeStrength = 0;
+	for (int32 Lateral : { -10, -1, 0, 1, 10 })
+	{
+		Light->SetWorldLocation(FVector(200, Lateral, 0));
+		Probe(X);
+		CheckFade(.8f);
+	}
+	// At ~6.3% a held sensor must wait for release. A tracking sensor stays free.
+	Sensor->SlowdownThreshold = Sensor->HoldThreshold;
+	Light->SetWorldLocation(FVector(200, 25, 0));
+	Probe(X);
+	Light->SetWorldLocation(FVector(200, 40, 0));
+	Probe(FVector(.2913, -.9566, 0));
+	Light->SetWorldLocation(FVector(200, -25, 0));
+	Probe(FVector(.1859, .9826, 0));
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Probe(FVector(.1859, .9826, 0));
+	Sensor->HoldReleaseThreshold = .2f;
+	Light->SetWorldLocation(FVector(200, 40, 0));
+	Probe(FVector(.1859, .9826, 0));
+	Sensor->HoldReleaseThreshold = Sensor->HoldThreshold;
+	Light->SetWorldLocation(FVector(200, 25, 0));
+	Probe(FVector(.1859, -.9826, 0));
+
+	// Exercise the fade curve at its midpoint, then verify multiplicative composition.
+	Light->SetWorldLocation(FVector(200, 59.45, 0));
+	Capture();
+	CheckFade(.4f);
+	Sensor->TurnFadeStrength = .75f;
+	Light->SetWorldLocation(FVector(200, -59.45, 0));
+	Capture();
+	CheckFade(.85f); // 60% remaining after cancellation times 25% remaining after the turn.
+	Sensor->TurnFadeStrength = 0;
+	Sensor->CancellationFadeEnd = .16f;
+	Sensor->CancellationFadeStart = .4f;
+	Sensor->CancellationFadeStrength = .6f;
+	Capture();
+	CheckFade(.6f);
+	Sensor->CancellationFadeStrength = 0;
+	Capture();
+	CheckFade(0);
+	Sensor->CancellationFadeEnd = .05f;
+	Sensor->CancellationFadeStart = .25f;
+	Sensor->CancellationFadeStrength = .8f;
+	Sensor->HoldReleaseThreshold = .08f;
+	Sensor->SlowdownThreshold = .3f;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Sun->SetIntensity(0);
+	Probe(X);
+	CheckFade(0);
+	Sun->SetIntensity(24.92f);
+	Probe(X);
+	CheckFade(.8f);
+	auto ProjectedRay = [&]()
+	{
+		const auto Rows = Read(Original->ShadowProjectionData);
+		return Rows.Num() >= 10 ? FVector(Rows[9].R, Rows[9].G, Rows[9].B) : FVector::ZeroVector;
+	};
+	Light->SetWorldLocation(FVector(200, 50, 0));
+	Capture();
+	const FVector Weak = ProjectedRay();
+	TestTrue(TEXT("Weak resultant starts turning gradually even at speed zero"), Weak.X < -.9 && Weak.Y < -.005);
+	Sensor->HoldThreshold = .2f;
+	Light->SetWorldLocation(FVector(200, -50, 0));
+	Probe(Weak);
+	Sensor->HoldThreshold = Sensor->SlowdownThreshold = 0;
+	Capture();
+	TestTrue(TEXT("Equal zero thresholds remove slowdown"), ProjectedRay().Y > .8);
+	Sensor->bStabilizeLightDirection = false;
+	Light->SetWorldLocation(FVector(200, 1, 0));
+	Capture();
+	TestTrue(TEXT("Disabled stabilization tracks an almost cancelled ray"), ProjectedRay().Y < -.98);
+	Sensor->bStabilizeLightDirection = true;
+	Sensor->HoldThreshold = .05f;
+	Sensor->SlowdownThreshold = .3f;
+	Light->SetWorldLocation(FVector(200, 50, 0));
+	Sun->UnregisterComponent();
+	Probe(FVector(-200, -50, 0).GetSafeNormal());
+
+	CheckFade(0);
+	Sensor->TurnFadeStrength = .75f;
+	// A local offset exposes any roll flip as the point moves across the zenith.
+	Sensor->RotationOffset = FRotator(0, 20, 0);
+	Light->SetWorldLocation(FVector(5, 0, 200));
+	Capture();
+	const FVector BeforePole = ProjectedRay();
+	Light->SetWorldLocation(FVector(-5, 0, 200));
+	Capture();
+	TestTrue(TEXT("Zenith crossing preserves the offset basis"), FVector::DotProduct(BeforePole, ProjectedRay()) > .995);
+	Sensor->RotationOffset = FRotator::ZeroRotator;
+	Light->SetWorldLocation(FVector(200, 0, 0));
+	Probe(X);
+	Light->SetIntensity(0);
+	Capture();
+	const FVector Fading = ProjectedRay();
+	TestTrue(TEXT("Darkness starts a gradual transition"), Fading.X < -.7 && Fading.X > -.9999);
+	for (int32 I = 0; I < 30; ++I) Capture();
+	Probe(Sensor->FallbackRotation.Vector());
+	Sensor->FallbackSpeed = 0;
+	Light->SetIntensity(100);
+	Probe(X);
 	Light->SetIntensity(0);
 	Probe(Sensor->FallbackRotation.Vector());
+	Sensor->FallbackSpeed = 12;
 	Sensor->LightSource = A->LightSource = EVrmLightDirectionSource::TLV;
 
 	// A moving pivot and the lagging CPU rotation must not move the GPU rig twice.
@@ -333,6 +484,22 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	TestTrue(TEXT("Current pivot and child offset"), ExpectedOrigin.Equals(
 		FVector(Rows[7].R + Rows[8].R, Rows[7].G + Rows[8].G, Rows[7].B + Rows[8].B), .01));
 	TestTrue(TEXT("Fallback and child rotation"), ExpectedRay.Equals(FVector(Rows[9].R, Rows[9].G, Rows[9].B), .001));
+	// CPU tracking consumes the same cancellation result via the asynchronous readback.
+	Original->bUseGPULightDirection = false;
+	Sensor->LightSource = EVrmLightDirectionSource::DirectLights;
+	Sensor->TurnFadeStrength = 0;
+	Sensor->SetWorldLocation(FVector::ZeroVector);
+	Sun->RegisterComponent();
+	Light->SetIntensity(100);
+	bool bCpuFaded = false;
+	for (int32 I = 0; I < 16 && !bCpuFaded; ++I)
+	{
+		Capture();
+		Tick(Sensor);
+		const auto CpuRows = Read(Original->ShadowProjectionData);
+		bCpuFaded = CpuRows.Num() >= 10 && FMath::IsNearlyEqual(CpuRows[8].A, .8f, .003f);
+	}
+	TestTrue(TEXT("CPU-tracked capture receives cancellation fade"), bCpuFaded);
 	return true;
 }
 #endif

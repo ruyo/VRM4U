@@ -5,8 +5,9 @@
 StructuredBuffer<float4> Points;
 StructuredBuffer<float4> Previous;
 RWStructuredBuffer<float4> Rotations;
-RWStructuredBuffer<float4> Results;
+RWStructuredBuffer<float> Results;
 uint PointCount;
+float DeltaSeconds;
 
 #if VRM_DIRECT_LIGHTS
 #include "/Engine/Private/SceneData.ush"
@@ -14,17 +15,17 @@ uint PointCount;
 
 StructuredBuffer<float4> ActiveLights;
 uint LightCount;
-groupshared float3 RaySums[64];
+groupshared float4 RaySums[64];
 
 // The list is shared by all sensors. Evaluate one light per lane, then reduce the
 // incident vectors in the group. No previous-frame data or shadow maps are needed.
-float3 DirectRay(float4 item, FDFVector3 origin, uint channels)
+float4 DirectRay(float4 item, FDFVector3 origin, uint channels)
 {
 	if ((uint(item.w) & channels) == 0) return 0;
 	FLightSceneData light = GetLightSceneData(uint(item.x));
 	uint kind = uint(item.z);
 	float weight = item.y * light.DiffuseScale;
-	if (kind == LIGHT_TYPE_DIRECTIONAL) return -light.Direction * weight;
+	if (kind == LIGHT_TYPE_DIRECTIONAL) return float4(-light.Direction, 1) * weight;
 
 	float3 toLight = DFSubtractDemote(light.WorldPosition, origin);
 	float d2 = dot(toLight, toLight);
@@ -40,21 +41,29 @@ float3 DirectRay(float4 item, FDFVector3 origin, uint channels)
 		weight *= spot * spot;
 	}
 	if (kind == LIGHT_TYPE_RECT) weight *= saturate(cone);
-	return -L * weight;
+	return float4(-L, 1) * weight;
 }
 #else
 Texture3D<float4> InnerLighting;
 Texture3D<float4> OuterLighting;
+Texture3D<float4> InnerAmbient;
+Texture3D<float4> OuterAmbient;
 SamplerState VolumeSampler;
-float3 MeasureLight(float4 Point)
+float4 MeasureLight(float4 Point)
 {
 	float3 InnerUV = (Point.xyz - View.TranslucencyLightingVolumeMin[0].xyz) * View.TranslucencyLightingVolumeInvSize[0].xyz;
 	float3 OuterUV = (Point.xyz - View.TranslucencyLightingVolumeMin[1].xyz) * View.TranslucencyLightingVolumeInvSize[1].xyz;
-	float3 SH;
+	float3 SH, ambient;
 	if (all(InnerUV >= 0) && all(InnerUV <= 1))
+	{
 		SH = InnerLighting.SampleLevel(VolumeSampler, InnerUV, 0).xyz;
+		ambient = InnerAmbient.SampleLevel(VolumeSampler, InnerUV, 0).xyz;
+	}
 	else if (all(OuterUV >= 0) && all(OuterUV <= 1))
+	{
 		SH = OuterLighting.SampleLevel(VolumeSampler, OuterUV, 0).xyz;
+		ambient = OuterAmbient.SampleLevel(VolumeSampler, OuterUV, 0).xyz;
+	}
 	else
 		return 0;
 
@@ -65,24 +74,54 @@ float3 MeasureLight(float4 Point)
 		+ View.SkyIrradianceEnvironmentMap[1].xyz * Weight.g
 		+ View.SkyIrradianceEnvironmentMap[2].xyz * Weight.b;
 	// Difference between opposite normals cancels the constant and second-order sky terms.
-	return -(ToLight + 2.0 * Point.w * Sky);
+	Sky *= 2.0 * Point.w;
+	// The zeroth SH coefficient preserves energy even when opposing vectors cancel.
+	float total = max(0, dot(ambient, LuminanceFactors()) / 0.282095);
+	return float4(-(ToLight + Sky), total + length(Sky));
 }
 
 #endif
+
+// Parallel transport the previous frame by the shortest rotation between rays.
+// For antipodal rays use the same orthogonal axis as FQuat::FindBetweenNormals.
+float4 TransportAim(float4 previousAim, float3 target)
+{
+	float3 from = QuatRotateVector(previousAim, float3(1,0,0));
+	float w = 1 + dot(from, target);
+	float3 axis = cross(from, target);
+	if (w < 1.e-6)
+	{
+		float3 basis = abs(from.x) > max(abs(from.y), abs(from.z)) ? float3(0,1,0) : float3(-1,0,0);
+		axis = cross(from, basis);
+		w = 0;
+	}
+	return QuatMultiply(normalize(float4(axis, w)), previousAim);
+}
+
+float Response(float speed, float confidence, float fallbackSpeed)
+{
+	if (confidence == 0) return 0;
+	if (speed < 0) return 1; // Camera cut
+	if (confidence < 0)
+		return fallbackSpeed > 0 ? 1 - exp(-fallbackSpeed * DeltaSeconds) : 1;
+	if (speed == 0 && confidence >= 1) return 1;
+	float rate = speed > 0 ? speed : 12.0 / max(1 - confidence, .001);
+	return 1 - exp(-rate * confidence * DeltaSeconds);
+}
 
 [numthreads(64, 1, 1)]
 void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane : SV_GroupIndex)
 {
 #if VRM_DIRECT_LIGHTS
 	uint i = Group.x;
-	uint base = 5*i;
+	uint base = 8*i;
 	float4 high = Points[base];
-	FDFVector3 origin = MakeDFVector3(high.xyz, Points[base+4].xyz);
-	float3 ray = 0;
+	FDFVector3 origin = MakeDFVector3(high.xyz, Points[base+7].xyz);
+	float4 sum = 0;
 	[loop]
 	for (uint j = Lane; j < LightCount; j += 64)
-		ray += DirectRay(ActiveLights[j], origin, uint(high.w));
-	RaySums[Lane] = ray;
+		sum += DirectRay(ActiveLights[j], origin, uint(high.w));
+	RaySums[Lane] = sum;
 	GroupMemoryBarrierWithGroupSync();
 	[unroll]
 	for (uint stride = 32; stride > 0; stride >>= 1)
@@ -91,34 +130,90 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 		GroupMemoryBarrierWithGroupSync();
 	}
 	if (Lane != 0) return;
-	ray = RaySums[0];
+	sum = RaySums[0];
 #else
 	uint i = Id.x;
 	if (i >= PointCount) return;
-	uint base = 4*i;
-	float3 ray = MeasureLight(Points[base]);
+	uint base = 7*i;
+	float4 sum = MeasureLight(Points[base]);
 #endif
-	Results[i] = float4(ray, 0);
-
-	// Match the component's world rotation, including yaw retention near the poles.
+	// W accumulates the magnitudes before cancellation. Darkness (-1) returns to
+	// fallback, while opposing lights (0) retain the last reliable orientation.
+	if (!all(isfinite(sum))) sum = 0;
+	float strength = length(sum.xyz);
 	float4 offset = Points[base+1];
 	float4 aim = Points[base+2];
-	float4 settings = Points[base+3]; // max pitch, interpolation weight, fallback yaw, previous index
+	float4 settings = Points[base+3]; // max pitch, response rate, fallback yaw, previous index
+	float4 stability = Points[base+4]; // hold, slowdown, fallback speed, release
+	float4 cancellation = Points[base+6]; // fade start, fade end, maximum fade
 	int prev = int(settings.w);
-	float2 state = float2(settings.z, 0);
-	if (prev >= 0) state = Previous[2*prev+1].xy;
-	bool valid = dot(ray, ray) > 1.e-8 && all(isfinite(ray));
-	if (valid)
+	float4 prior = 0, history = 0;
+	if (prev >= 0)
 	{
-		float3 d = normalize(ray);
-		if (dot(d.xy, d.xy) > 1.e-4) state.x = atan2(d.y, d.x);
-		float pitch = min(atan2(d.z, length(d.xy)), settings.x);
-		aim = QuatMultiply(QuatFromAxisAngle(float3(0,0,1), state.x),
-			QuatFromAxisAngle(float3(0,-1,0), pitch));
+		prior = Previous[3*prev+1];
+		if (settings.y >= 0) history = Previous[3*prev+2]; // reset hysteresis and turn fade on cuts
 	}
-	float4 q = QuatMultiply(aim, offset);
-	if (prev >= 0 && state.y > 0 && settings.y < 1)
-		q = QuatSlerpPrecise(Previous[2*prev], q, settings.y);
-	Rotations[2*i] = normalize(q);
-	Rotations[2*i+1] = float4(state.x, valid ? 1 : state.y, 0, 0);
+	bool lit = max(sum.w, strength) > 1.e-4;
+	float ratio = strength > 1.e-4 ? saturate(strength / max(sum.w, 1.e-4)) : 0;
+	bool holding = lit && stability.x >= 0 &&
+		(ratio <= stability.x || (history.z > .5 && ratio < stability.w));
+	float confidence = strength > 1.e-4 ? 1 : -1;
+	if (holding) confidence = 0;
+	else if (lit && stability.x >= 0 && stability.y > stability.x)
+		confidence = smoothstep(stability.x, stability.y, ratio);
+
+	// Fade continuously from the measured ratio, independently of the hold latch.
+	// Darkness follows Fallback Rotation and is not cancellation.
+	float cancellationFade = 0;
+	if (lit && cancellation.z > 0)
+	{
+		float amount = cancellation.x > cancellation.y ?
+			1 - smoothstep(cancellation.y, cancellation.x, ratio) : float(ratio <= cancellation.y);
+		cancellationFade = amount * cancellation.z;
+	}
+	// FVrmLightMeasurement. Scalar layout keeps the CPU readback at 20 bytes per sensor.
+	Results[5*i] = sum.x;
+	Results[5*i+1] = sum.y;
+	Results[5*i+2] = sum.z;
+	Results[5*i+3] = confidence;
+	Results[5*i+4] = cancellationFade;
+
+	bool tracked = dot(prior, prior) > .5;
+	if (confidence > 0)
+	{
+		float3 d = sum.xyz / strength;
+		float yaw = settings.z;
+		if (dot(d.xy, d.xy) > 1.e-10) yaw = atan2(d.y, d.x);
+		else if (tracked)
+		{
+			float3 forward = QuatRotateVector(prior, float3(1,0,0));
+			if (dot(forward.xy, forward.xy) > 1.e-10) yaw = atan2(forward.y, forward.x);
+		}
+		float pitch = min(atan2(d.z, length(d.xy)), settings.x);
+		aim = QuatMultiply(QuatFromAxisAngle(float3(0,0,1), yaw), QuatFromAxisAngle(float3(0,-1,0), pitch));
+		if (tracked) aim = TransportAim(prior, QuatRotateVector(aim, float3(1,0,0)));
+	}
+	if (tracked)
+		aim = QuatSlerpPrecise(prior, aim, Response(settings.y, confidence, stability.z));
+	aim = normalize(aim);
+	// Retain the uncorrected frame so a local offset is never integrated twice.
+	float4 rotation = normalize(QuatMultiply(aim, offset));
+	float4 turn = Points[base+5]; // start and end in degrees/s, maximum fade, recovery seconds
+	float fade = 0;
+	if (tracked && settings.y >= 0 && turn.z > 0)
+	{
+		fade = history.x;
+		if (DeltaSeconds > 0)
+		{
+			float3 before = QuatRotateVector(Previous[3*prev], float3(1,0,0));
+			float3 after = QuatRotateVector(rotation, float3(1,0,0));
+			float speed = degrees(2 * asin(saturate(.5 * length(after - before)))) / DeltaSeconds;
+			float target = turn.y > turn.x ? smoothstep(turn.x, turn.y, speed) : float(speed > turn.x);
+			fade = max(target, turn.w > 0 ? fade - DeltaSeconds / turn.w : 0);
+		}
+	}
+	Rotations[3*i] = rotation;
+	Rotations[3*i+1] = tracked || confidence > 0 ? aim : 0;
+	float shadowFade = 1 - (1 - fade * turn.z) * (1 - cancellationFade);
+	Rotations[3*i+2] = float4(fade, shadowFade, float(holding), 0);
 }

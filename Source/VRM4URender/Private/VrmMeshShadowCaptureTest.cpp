@@ -3,6 +3,8 @@
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && !UE_VERSION_OLDER_THAN(5, 4, 0)
 #include "VrmMeshShadowCaptureComponent.h"
 #include "VrmMeshShadowCaptureRenderer.h"
+#include "VrmShadowAtlas.h"
+#include "RenderGraphUtils.h"
 #include "VrmPoseableMeshComponent.h"
 #include "AssetCompilingManager.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -513,6 +515,31 @@ bool FVrmMeshShadowCaptureTest::RunTest(const FString&)
 	TestEqual(TEXT("Tent matches reference at qualities 2 through 4"), TentErrors, 0);
 	TestEqual(TEXT("Distance fade matches the per-tap reference at qualities 2 through 4"), DistanceErrors, 0);
 	TestTrue(TEXT("Receiver contains partial distance fades"), FadedPixels > 0);
+
+	// Replay the same projection with a known turn fade and verify the actual receiver material.
+	const auto NearRows = Read(A->ShadowProjectionData);
+	if (NearRows.Num() < VrmShadowAtlas::Columns) return false;
+	auto* Meta = A->ShadowProjectionData->GameThread_GetRenderTargetResource();
+	TArray<FVector4f> Replay;
+	for (int32 I = 0; I < VrmShadowAtlas::Columns; ++I)
+		Replay.Emplace(NearRows[I].R, NearRows[I].G, NearRows[I].B, NearRows[I].A);
+	Replay[8].W = .75f;
+	ENQUEUE_RENDER_COMMAND(VrmTestTurnFade)([Meta, Replay = MoveTemp(Replay)](FRHICommandListImmediate& RHICmdList)
+	{
+		FRDGBuilder Graph(RHICmdList);
+		auto* Texture = RegisterExternalTexture(Graph, Meta->GetRenderTargetTexture(), TEXT("VRM.TestTurnFade"));
+		VrmShadowAtlas::WriteMetadata(Graph, Texture, Replay, ERenderTargetLoadAction::ELoad);
+		Graph.Execute();
+	});
+	Capture();
+	const auto Faded = Read(View->TextureTarget);
+	if (!TestEqual(TEXT("Turn fade receiver size"), Faded.Num(), NearPixels.Num())) return false;
+	const auto& Behind = Faded[128 * 256 + 128];
+	TestTrue(TEXT("Turn fade leaves 25 percent shadow and preserves lit pixels"),
+		FMath::IsNearlyEqual(Behind.R, .75f, .003f) && Behind.G > .99f);
+	const auto& Grazing = Faded[128 * 256 + 130];
+	TestTrue(TEXT("Both samplers multiply turn fade with facing"),
+		FMath::IsNearlyEqual(Grazing.R, .875f, .003f) && FMath::IsNearlyEqual(Grazing.G, .875f, .003f));
 
 	// Shift the projector, caster and probes together by 100 km plus a sub-float offset.
 	Parent->SetWorldLocation(FVector(0, 10000000.375, 0));

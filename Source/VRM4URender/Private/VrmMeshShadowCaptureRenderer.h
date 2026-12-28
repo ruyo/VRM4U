@@ -44,6 +44,7 @@ namespace VrmMeshShadowCapture
 		FVector Pivot = FVector::ZeroVector;
 		FQuat PivotRotation = FQuat::Identity;
 #endif
+		float ShadowFade = 0.f;
 		float Width = 35;
 		float Near = 0;
 		float Far = 60;

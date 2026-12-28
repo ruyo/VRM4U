@@ -19,11 +19,11 @@ float4 WriteProjectionPS(float4 position : SV_Position) : SV_Target0
 	if (i == 2) return float4(0,0,1,1);
 	if (i == 6) return float4(.5,.5,ProjectionParams.z,1);
 
-	float4 parent = Rotations[RotationIndex * 2];
+	float4 parent = Rotations[RotationIndex * 3];
 	if (i == 7 || i == 8)
 	{
 		FDFVector3 origin = DFAdd(MakeDFVector3(PivotHigh, PivotLow), QuatRotateVector(parent, ChildOffset));
-		return i == 7 ? float4(origin.High, ProjectionParams.w) : float4(origin.Low, 0);
+		return i == 7 ? float4(origin.High, ProjectionParams.w) : float4(origin.Low, Rotations[RotationIndex * 3 + 2].y);
 	}
 	float4 q = QuatMultiply(parent, ChildRotation);
 	float3 forward = QuatRotateVector(q, float3(1,0,0));

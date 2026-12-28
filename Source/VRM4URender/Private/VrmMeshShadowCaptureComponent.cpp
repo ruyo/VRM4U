@@ -174,13 +174,15 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 	static bool BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
 		VrmMeshShadowCapture::FRequest& Request)
 	{
-		if (!Capture.bUseGPULightDirection) return false;
 		for (const USceneComponent* Node = &Capture; Node && Node != &Mesh; Node = Node->GetAttachParent())
 		{
 			if (const auto* Light = Cast<UVrmLightDirectionComponent>(Node))
 			{
 				if (Light->IsComponentTickEnabled())
 				{
+					const float Turn = Light->TurnFade * FMath::Clamp(Light->TurnFadeStrength, 0.f, 1.f);
+					Request.ShadowFade = 1.f - (1.f - Turn) * (1.f - Light->CancellationFade);
+					if (!Capture.bUseGPULightDirection) return false;
 					Request.Light = Light->Sample;
 					Request.Pivot = Light->GetComponentLocation();
 					Request.PivotRotation = Light->GetComponentQuat();

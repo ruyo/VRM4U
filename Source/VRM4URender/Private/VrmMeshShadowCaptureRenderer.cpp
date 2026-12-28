@@ -472,7 +472,7 @@ static void WriteProjection(FRDGBuilder& Graph, FRDGTextureRef Depth, FRDGTextur
 	for (int32 I = 0; I < 4; ++I)
 		Rows[3+I] = FVector4f(Matrix.M[I][0], Matrix.M[I][1], Matrix.M[I][2], Matrix.M[I][3]);
 	Rows[7] = FVector4f(High, Request.Quality);
-	Rows[8] = FVector4f(Low, 0);
+	Rows[8] = FVector4f(Low, Request.ShadowFade);
 	Rows[9] = FVector4f(FVector3f(Request.Projector.GetRotation().GetForwardVector()), 0);
 	VrmShadowAtlas::WriteMetadata(Graph, Meta, Rows, ClearOnLoad(Graph, Meta));
 }

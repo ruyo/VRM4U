@@ -171,10 +171,13 @@ float VrmSampleShadowMap(Texture2D Atlas, Texture2D Metadata, FDFVector3 WorldPo
 	float Bias, bool usePCF, int qualityOverride)
 {
 	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
-	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, Metadata.Load(int3(8, 0, 0)).xyz);
+	float4 lowAndFade = Metadata.Load(int3(8, 0, 0));
+	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, lowAndFade.xyz);
 	int quality = usePCF ? (qualityOverride > 0 ? qualityOverride : int(originAndQuality.w)) : 1;
-	return VrmSampleRelativeShadowMap(Atlas, Metadata, DFSubtractDemote(WorldPosition, origin),
+	float visibility = VrmSampleRelativeShadowMap(Atlas, Metadata, DFSubtractDemote(WorldPosition, origin),
 		NormalWS, VrmReceiverPlane(WorldPosition), Bias, quality);
+	// MeshShadow stores the combined shadow fade in the low origin's unused W. Other atlas rows write zero.
+	return lerp(visibility, 1.0, saturate(lowAndFade.w));
 }
 
 // Orthogonal projection axes with equal U and V scale let us solve the plane
@@ -234,7 +237,8 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 	if (facing <= 0.0) return 1.0;
 
 	float4 originAndQuality = Metadata.Load(int3(7, 0, 0));
-	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, Metadata.Load(int3(8, 0, 0)).xyz);
+	float4 lowAndFade = Metadata.Load(int3(8, 0, 0));
+	FDFVector3 origin = MakeDFVector3(originAndQuality.xyz, lowAndFade.xyz);
 	float3 relative = DFSubtractDemote(WorldPosition, origin);
 	float4 offset = Metadata.Load(int3(6, 0, 0));
 	float3x3 projection = float3x3(row0, row1, row2);
@@ -273,7 +277,7 @@ float VrmSampleMeshShadowMap(Texture2D Depth, Texture2D Metadata, FDFVector3 Wor
 		else
 			visibility = VrmFilterShadowTile(Depth, 0, size, p.xy, compareDepth, true, quality, true, true, slope, meshRange);
 	}
-	return lerp(1.0, visibility, facing);
+	return lerp(1.0, visibility, facing * (1 - saturate(lowAndFade.w)));
 }
 
 // Linear RGB screen-space visibility. Outside the captured viewport is fully lit.

@@ -5,6 +5,15 @@
 
 class FSceneViewFamily;
 
+// Matches the five scalar fields written by VrmLightDirection.usf.
+struct FVrmLightMeasurement
+{
+	FVector3f Ray = FVector3f::ZeroVector;
+	float Confidence = -1.f; // -1 for darkness, 0 while holding
+	float CancellationFade = 0.f;
+};
+static_assert(sizeof(FVrmLightMeasurement) == 5 * sizeof(float));
+
 // One per registration. Removing or reordering sensors must never redirect a pending result.
 struct FVrmLightDirectionSample
 {
@@ -21,9 +30,9 @@ struct FVrmLightDirectionSample
 	FCriticalSection Mutex;
 	uint64 Serial = 0;
 	uint64 ResetSerial = 0;
-	FVector3f Value = FVector3f::ZeroVector;
+	FVrmLightMeasurement Value;
 
-	void Publish(uint64 InSerial, FVector3f InValue)
+	void Publish(uint64 InSerial, const FVrmLightMeasurement& InValue)
 	{
 		FScopeLock Lock(&Mutex);
 		if (InSerial > Serial && InSerial >= ResetSerial)

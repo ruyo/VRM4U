@@ -19,6 +19,8 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorld
 
 UE 5.6〜5.9 で [Vrm Light Direction](LightDirection.md) の子にすると、**Use GPU Light Direction**（既定オン）が使えます。オンでは親の **Light Source** が **TLV**（既定）なら前回の光方向を、**Direct Lights** ならその描画で求めた直接光の方向を使います。照明の変化に即座に追従させる場合は **Direct Lights** と **Rotation Speed = 0** を選びます。オフではキャプチャ自身の Transform で描きます。どちらでもマテリアルと Custom ノードは共通です。カメラカット時は最初の測定結果を補間なしで反映します。
 
+照明の向きが急に変わるときの影の濃さは、親の **Vrm Light Direction → MeshShadow Turn Fade** で設定します。既定では秒速 180° から薄くなり、秒速 720° 以上で通常の 25% の濃さになります。**Turn Fade Strength** を 0 にすると無効です。光が相殺されている間の影の濃さは **MeshShadow Cancellation Fade** で調整します。向きが止まっても相殺による減衰は残ります。保持を解除する割合は **Stabilization → Hold Release Threshold** で変更できます。[調整項目と相殺時の動作](LightDirection.md) を参照してください。既存の Custom ノードもシェーダーの再コンパイルで反映されます。
+
 ### 近くの面だけに影を落とす
 
 距離は、深度マップに記録された一番手前の面から影を受ける位置まで、投影方向に沿って測ります。前髪だけを対象にするときは Material Slots で前髪を選んでください。キャプチャの Near Plane と Far Plane の範囲内で有効です。

@@ -33,7 +33,10 @@ struct FPoint
 	FQuat4f Fallback;
 	float FallbackYaw;
 	float MaxPitch;
-	float Alpha;
+	float Speed;
+	FVector4f Stabilization;
+	FVector4f Turn;
+	FVector4f Cancellation;
 	bool bSourceChanged;
 };
 
@@ -42,6 +45,7 @@ struct FBatch
 	TArray<FPoint> Points;
 	FRDGTextureHandle FirstTexture;
 	uint64 Serial = 0;
+	float Delta = 0;
 	bool bCameraCut = false;
 	mutable bool bProcessed = false;
 
@@ -56,7 +60,7 @@ struct FBatch
 				continue;
 			}
 			Point.Sample->Rotations.SafeRelease();
-			Point.Sample->Publish(Serial, FVector3f::ZeroVector);
+			Point.Sample->Publish(Serial, {});
 		}
 	}
 };
@@ -87,9 +91,9 @@ struct FPending
 		if (!bCopySubmitted.Load()) return;
 #endif
 		if (Samples.IsEmpty() || !Buffer.IsReady()) return;
-		const auto* Data = static_cast<const FVector4f*>(Buffer.Lock(Samples.Num() * sizeof(FVector4f)));
+		const auto* Data = static_cast<const FVrmLightMeasurement*>(Buffer.Lock(Samples.Num() * sizeof(FVrmLightMeasurement)));
 		for (int32 I = 0; I < Samples.Num(); ++I)
-			Samples[I]->Publish(Serial, Data ? FVector3f(Data[I]) : FVector3f::ZeroVector);
+			Samples[I]->Publish(Serial, Data ? Data[I] : FVrmLightMeasurement{});
 		if (Data) Buffer.Unlock();
 		Samples.Reset();
 	}
@@ -110,11 +114,14 @@ class FVrmLightDirectionCS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, InnerLighting)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, OuterLighting)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, InnerAmbient)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, OuterAmbient)
+		SHADER_PARAMETER(float, DeltaSeconds)
 		SHADER_PARAMETER_SAMPLER(SamplerState, VolumeSampler)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Points)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Previous)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, Rotations)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, Results)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, Results)
 		SHADER_PARAMETER(uint32, PointCount)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -172,10 +179,10 @@ static uint8 GetChannels(const USceneComponent& Sensor)
 
 static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& Data, bool bDirect, FPending* Readback)
 {
-	FRDGTextureRef Inner = nullptr, Outer = nullptr;
+	FRDGTextureRef Inner = nullptr, Outer = nullptr, InnerAmbient = nullptr, OuterAmbient = nullptr;
 	if (!View.Family->EngineShowFlags.DirectLighting ||
 		(bDirect && (!UseGPUScene(View.GetShaderPlatform()) || !View.Family->Scene->GetRenderScene())) ||
-		(!bDirect && !VrmLightDirectionTLV::FindBeforeBlur(Graph, Data.FirstTexture, Inner, Outer)))
+		(!bDirect && !VrmLightDirectionTLV::FindBeforeBlur(Graph, Data.FirstTexture, Inner, Outer, InnerAmbient, OuterAmbient)))
 	{
 		Data.Invalidate();
 		return;
@@ -185,7 +192,7 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 	// Pack settings with the position. Each previous index belongs to this registration,
 	// not to its (possibly changed) position in the new batch.
 	TArray<FVector4f> Points;
-	Points.Reserve(Count * (bDirect ? 5 : 4));
+	Points.Reserve(Count * (bDirect ? 8 : 7));
 	TRefCountPtr<FRDGPooledBuffer> Previous;
 	for (const FPoint& Point : Data.Points)
 	{
@@ -196,15 +203,18 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 		Points.Emplace(Position, Point.WeightOrChannels);
 		Points.Emplace(Point.Offset.X, Point.Offset.Y, Point.Offset.Z, Point.Offset.W);
 		Points.Emplace(Point.Fallback.X, Point.Fallback.Y, Point.Fallback.Z, Point.Fallback.W);
-		const float Alpha = Data.bCameraCut || Sample.bResetRotation ? 1.f : Point.Alpha;
-		Points.Emplace(Point.MaxPitch, Alpha, Point.FallbackYaw, float(Index));
+		const float Speed = Data.bCameraCut || Sample.bResetRotation ? -1.f : Point.Speed;
+		Points.Emplace(Point.MaxPitch, Speed, Point.FallbackYaw, float(Index));
+		Points.Add(Point.Stabilization);
+		Points.Add(Point.Turn);
+		Points.Add(Point.Cancellation);
 		if (bDirect) Points.Emplace(FVector3f(Point.Position - FVector(Position)), 0.f);
 	}
 
-	const uint32 Bytes = Count * sizeof(FVector4f);
+	const uint32 Bytes = Count * sizeof(FVrmLightMeasurement);
 	auto* Input = CreateStructuredBuffer(Graph, TEXT("VRM.LightDirection.Points"), sizeof(FVector4f), Points.Num(),
 		Points.GetData(), Points.Num() * sizeof(FVector4f));
-	auto* Rotations = Graph.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Count * 2), TEXT("VRM.LightDirection.Rotations"));
+	auto* Rotations = Graph.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Count * 3), TEXT("VRM.LightDirection.Rotations"));
 	const auto& History = Graph.ConvertToExternalBuffer(Rotations);
 	for (int32 I = 0; I < Count; ++I)
 	{
@@ -213,7 +223,7 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 		Sample.Index = I;
 		Sample.bResetRotation = false;
 	}
-	FRDGBufferRef Output = Graph.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Count), TEXT("VRM.LightDirection.Results"));
+	FRDGBufferRef Output = Graph.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), Bytes / sizeof(float)), TEXT("VRM.LightDirection.Results"));
 	auto* Params = Graph.AllocParameters<FVrmLightDirectionCS::FParameters>();
 	if (bDirect)
 	{
@@ -224,8 +234,11 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 		Params->View = View.ViewUniformBuffer;
 		Params->InnerLighting = Inner;
 		Params->OuterLighting = Outer;
+		Params->InnerAmbient = InnerAmbient;
+		Params->OuterAmbient = OuterAmbient;
 		Params->VolumeSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 	}
+	Params->DeltaSeconds = Data.Delta;
 	Params->Points = Graph.CreateSRV(Input);
 	Params->Previous = Graph.CreateSRV(Previous ? Graph.RegisterExternalBuffer(Previous) : Input);
 	Params->Rotations = Graph.CreateUAV(Rotations);
@@ -338,6 +351,7 @@ public:
 		LastTime = Time;
 		const float Delta = FMath::Max(0.f, Family.Time.GetDeltaWorldTimeSeconds());
 		auto& Data = *Family.GetOrCreateExtentionData<VrmLightDirection::FFamilyData>();
+		Data.TLV.Delta = Data.Direct.Delta = Delta;
 		Data.TLV.Serial = Data.Direct.Serial = ++NextSerial;
 		Data.TLV.bCameraCut = Data.Direct.bCameraCut = bCut;
 		for (const auto& Weak : Components)
@@ -348,17 +362,28 @@ public:
 				auto& Batch = bDirect ? Data.Direct : Data.TLV;
 				const bool bChanged = C->Sample->bDirect != bDirect;
 				C->Sample->bDirect = bDirect;
+				// The GPU drops its prior frame on source changes. Start the CPU basis afresh too.
+				if (bChanged) C->bReceivedSample = false;
 				if (bCut || bChanged)
 				{
 					FScopeLock Lock(&C->Sample->Mutex);
 					C->Sample->ResetSerial = Batch.Serial;
 				}
-				const float Alpha = C->RotationSpeed <= 0.f ? 1.f : 1.f - FMath::Exp(-C->RotationSpeed * Delta);
 				const float WeightOrChannels = bDirect ? float(VrmLightDirection::GetChannels(*C)) : FMath::Max(0.f, C->SkyLightWeight);
+				const float Hold = C->bStabilizeLightDirection ? FMath::Clamp(C->HoldThreshold, 0.f, 1.f) : -1.f;
+				const float Slow = FMath::Clamp(C->SlowdownThreshold, Hold, 1.f);
+				const float Start = FMath::Max(0.f, C->TurnFadeStart);
+				const float Release = FMath::Clamp(C->HoldReleaseThreshold, Hold, 1.f);
+				const float FadeStart = FMath::Clamp(C->CancellationFadeStart, 0.f, 1.f);
 				Batch.Points.Add({C->GetComponentLocation(), WeightOrChannels, C->Sample,
 					FQuat4f(C->RotationOffset.Quaternion()), FQuat4f(C->FallbackRotation.Quaternion()),
 					float(FMath::DegreesToRadians(C->FallbackRotation.Yaw)),
-					-FMath::DegreesToRadians(FMath::Clamp(C->MinElevation, -90.f, 90.f)), Alpha, bChanged});
+					-FMath::DegreesToRadians(FMath::Clamp(C->MinElevation, -90.f, 90.f)), FMath::Max(0.f, C->RotationSpeed),
+					FVector4f(Hold, Slow, FMath::Max(C->FallbackSpeed, 0.f), Release),
+					FVector4f(Start, FMath::Max(Start, C->TurnFadeEnd), FMath::Clamp(C->TurnFadeStrength, 0.f, 1.f),
+						FMath::Max(0.f, C->TurnFadeRecovery)),
+					FVector4f(FadeStart, FMath::Clamp(C->CancellationFadeEnd, 0.f, FadeStart),
+						FMath::Clamp(C->CancellationFadeStrength, 0.f, 1.f), 0.f), bChanged});
 			}
 		}
 	}
@@ -418,7 +443,7 @@ void UVrmLightDirectionComponent::OnRegister()
 #if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	if (!FApp::CanEverRender() || GUsingNullRHI || !GetWorld() || !GetWorld()->Scene ||
 		GetWorld()->Scene->GetFeatureLevel() < ERHIFeatureLevel::SM5) return;
-	LastAzimuth = FallbackRotation.Yaw;
+	TrackedAim = FallbackRotation.Quaternion();
 	FVrmLightDirectionExtension::Add(*this);
 #endif
 }
@@ -430,6 +455,7 @@ void UVrmLightDirectionComponent::OnUnregister()
 	Extension.Reset();
 	Sample.Reset();
 	bReceivedSample = bHasLightDirection = false;
+	TurnFade = CancellationFade = 0.f;
 	LightDirection = FVector::ZeroVector;
 	LightStrength = 0.f;
 #endif
@@ -442,30 +468,60 @@ void UVrmLightDirectionComponent::TickComponent(float DeltaTime, ELevelTick Tick
 #if !UE_VERSION_OLDER_THAN(5, 6, 0) && UE_VERSION_OLDER_THAN(5, 10, 0)
 	if (!Sample) return;
 	FVector Ray;
+	float Confidence;
 	bool bSnap = false;
 	{
 		FScopeLock Lock(&Sample->Mutex);
 		if (Sample->Serial < Sample->ResetSerial) return;
 		bSnap = Sample->ResetSerial != 0;
 		Sample->ResetSerial = 0;
-		Ray = FVector(Sample->Value);
+		Ray = FVector(Sample->Value.Ray);
+		Confidence = Sample->Value.Confidence;
+		CancellationFade = Sample->Value.CancellationFade;
 	}
 	LightStrength = Ray.ContainsNaN() ? 0.f : float(Ray.Size());
-	bHasLightDirection = LightStrength > KINDA_SMALL_NUMBER;
+	// Match the GPU response. Zero confidence means opposing lights, negative means darkness.
+	bHasLightDirection = Confidence > 0 && LightStrength > KINDA_SMALL_NUMBER;
 	LightDirection = bHasLightDirection ? Ray.GetSafeNormal() : FVector::ZeroVector;
-	FRotator Aim = FallbackRotation;
+	FQuat Target = FallbackRotation.Quaternion();
 	if (bHasLightDirection)
 	{
-		Aim = LightDirection.Rotation();
-		if (LightDirection.SizeSquared2D() > KINDA_SMALL_NUMBER)
-			LastAzimuth = Aim.Yaw;
-		Aim.Yaw = LastAzimuth;
+		FRotator Aim = LightDirection.Rotation();
+		if (LightDirection.SizeSquared2D() < 1.e-10)
+			Aim.Yaw = bReceivedSample ? TrackedAim.GetForwardVector().Rotation().Yaw : FallbackRotation.Yaw;
 		Aim.Pitch = FMath::Min(Aim.Pitch, -double(FMath::Clamp(MinElevation, -90.f, 90.f)));
+		Target = bReceivedSample ? FQuat::FindBetweenNormals(TrackedAim.GetForwardVector(), Aim.Vector()) * TrackedAim : Aim.Quaternion();
 	}
-	const FQuat Target = Aim.Quaternion() * RotationOffset.Quaternion();
-	const float Alpha = bSnap || !bReceivedSample || RotationSpeed <= 0.f ? 1.f : 1.f - FMath::Exp(-RotationSpeed * DeltaTime);
+	else if (Confidence == 0 && bReceivedSample)
+	{
+		Target = TrackedAim;
+	}
+
+	float Alpha = 1.f;
+	if (bReceivedSample && !bSnap)
+	{
+		if (Confidence < 0)
+			Alpha = FallbackSpeed > 0 ? 1.f - FMath::Exp(-FallbackSpeed * DeltaTime) : 1.f;
+		else if (RotationSpeed > 0 || Confidence < 1.f)
+		{
+			const float Rate = RotationSpeed > 0 ? RotationSpeed : 12.f / FMath::Max(1.f - Confidence, .001f);
+			Alpha = 1.f - FMath::Exp(-Rate * Confidence * DeltaTime);
+		}
+	}
+	TrackedAim = FQuat::Slerp(TrackedAim, Target, Alpha);
+	const FQuat Rotation = TrackedAim * RotationOffset.Quaternion();
+	// Use the actual turn after interpolation, including local correction but excluding roll.
+	if (!bReceivedSample || bSnap || TurnFadeStrength <= 0)
+		TurnFade = 0.f;
+	else if (DeltaTime > 0.f)
+	{
+		const double Cosine = FVector::DotProduct(GetForwardVector(), Rotation.GetForwardVector());
+		const float Speed = float(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Cosine, -1.0, 1.0))) / DeltaTime);
+		const float Start = FMath::Max(0.f, TurnFadeStart);
+		const float Fade = TurnFadeEnd > Start ? FMath::SmoothStep(Start, TurnFadeEnd, Speed) : float(Speed > Start);
+		TurnFade = FMath::Max(Fade, TurnFadeRecovery > 0 ? TurnFade - DeltaTime / TurnFadeRecovery : 0.f);
+	}
 	bReceivedSample |= bHasLightDirection;
-	const FQuat Rotation = FQuat::Slerp(GetComponentQuat(), Target, Alpha);
 	if (!Rotation.Equals(GetComponentQuat(), 1.e-6)) SetWorldRotation(Rotation);
 #if ENABLE_DRAW_DEBUG
 	if (bDrawDebug)
