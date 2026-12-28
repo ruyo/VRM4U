@@ -24,6 +24,69 @@ namespace VrmLightDirection
 {
 using FSample = TSharedPtr<FVrmLightDirectionSample, ESPMode::ThreadSafe>;
 
+// All angles are in degrees. The socket's world frame is independent of this sensor's absolute rotation.
+struct FRelativeLimit
+{
+	FQuat Reference = FQuat::Identity;
+	FVector4f Bounds = FVector4f(0, 0, 0, 0);
+	float FadeAngle = -1.f; // Negative disables limits, zero clamps without fading.
+
+	explicit FRelativeLimit(const UVrmLightDirectionComponent& Sensor)
+	{
+		if (!Sensor.bLimitRelativeLightDirection) return;
+		const USceneComponent* Parent = Sensor.GetAttachParent();
+		const FQuat Socket = Parent ? Parent->GetSocketQuaternion(Sensor.GetAttachSocketName()) : FQuat::Identity;
+		Reference = Socket * Sensor.ReferenceRotationOffset.Quaternion();
+		const float MinYaw = FMath::Clamp(Sensor.MinYaw, -180.f, 180.f);
+		const float MinPitch = FMath::Clamp(Sensor.MinPitch, -90.f, 90.f);
+		Bounds = FVector4f(MinYaw, FMath::Clamp(Sensor.MaxYaw, MinYaw, 180.f),
+			MinPitch, FMath::Clamp(Sensor.MaxPitch, MinPitch, 90.f));
+		FadeAngle = Sensor.OutOfRangeMode == EVrmLightOutOfRangeMode::ClampAndFade
+			? FMath::Clamp(Sensor.OutOfRangeFadeAngle, .1f, 180.f) : 0.f;
+	}
+
+	// Match LimitAim in VrmLightDirection.usf. Choose the nearer yaw boundary across the +/-180 seam.
+	FRotator LocalAngles(const FQuat& Aim) const
+	{
+		const FVector Ray = Aim.GetForwardVector();
+		const FVector Local = Reference.UnrotateVector(Ray);
+		FRotator Angles = Local.Rotation();
+		if (Local.SizeSquared2D() < 1.e-10) Angles.Yaw = 0;
+		if (FMath::Abs(Angles.Yaw) > 179.9999) Angles.Yaw = 180;
+		const double Mid = .5 * (Bounds.X + Bounds.Y);
+		if (Angles.Yaw - Mid > 180) Angles.Yaw -= 360;
+		if (Angles.Yaw - Mid < -180) Angles.Yaw += 360;
+		return Angles;
+	}
+
+	float Constrain(FQuat& Aim, const FQuat& Prior, const FQuat& Goal, float Alpha) const
+	{
+		const FRotator Angles = LocalAngles(Aim);
+		double Yaw = FMath::Clamp(Angles.Yaw, double(Bounds.X), double(Bounds.Y));
+		const double Pitch = FMath::Clamp(Angles.Pitch, double(Bounds.Z), double(Bounds.W));
+		// Use the allowed yaw arc for the entire crossing. Otherwise successive short
+		// steps alternate between advancing and turning back toward the forbidden sector.
+		const float Span = Bounds.Y - Bounds.X;
+		if (Alpha < 1.f && Span >= 180.f && Span < 360.f)
+		{
+			const double From = LocalAngles(Prior).Yaw;
+			const double To = LocalAngles(Goal).Yaw;
+			if (FMath::Abs(To - From) >= 179.9999)
+				Yaw = FMath::Clamp(From + Alpha * (To - From), double(Bounds.X), double(Bounds.Y));
+		}
+		if (Yaw == Angles.Yaw && Pitch == Angles.Pitch) return 0.f;
+		const FVector Ray = Aim.GetForwardVector();
+		const FVector Limited = Reference.RotateVector(FRotator(Pitch, Yaw, 0).Vector());
+		Aim = FQuat::FindBetweenNormals(Ray, Limited) * Aim;
+		if (Alpha < 1.f || FadeAngle <= 0.f) return 0.f;
+		const float Angle = float(FMath::RadiansToDegrees(2.0 * FMath::Asin(FMath::Min(.5 * (Limited - Ray).Size(), 1.0))));
+		// Reach zero opacity before the nearest boundary switches sides, even for wide yaw ranges.
+		const float RearWidth = .4f * (360.f - (Bounds.Y - Bounds.X));
+		const float RearFade = RearWidth > 0.f ? FMath::SmoothStep(0.f, RearWidth, float(FMath::Abs(Angles.Yaw - Yaw))) : 0.f;
+		return FMath::Max(RearFade, FMath::SmoothStep(0.f, FadeAngle, Angle));
+	}
+};
+
 struct FPoint
 {
 	FVector Position;
@@ -37,6 +100,7 @@ struct FPoint
 	FVector4f Stabilization;
 	FVector4f Turn;
 	FVector4f Cancellation;
+	FRelativeLimit Limit;
 	bool bSourceChanged;
 };
 
@@ -192,7 +256,7 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 	// Pack settings with the position. Each previous index belongs to this registration,
 	// not to its (possibly changed) position in the new batch.
 	TArray<FVector4f> Points;
-	Points.Reserve(Count * (bDirect ? 8 : 7));
+	Points.Reserve(Count * (bDirect ? 10 : 9));
 	TRefCountPtr<FRDGPooledBuffer> Previous;
 	for (const FPoint& Point : Data.Points)
 	{
@@ -207,7 +271,10 @@ static void Dispatch(FRDGBuilder& Graph, const FSceneView& View, const FBatch& D
 		Points.Emplace(Point.MaxPitch, Speed, Point.FallbackYaw, float(Index));
 		Points.Add(Point.Stabilization);
 		Points.Add(Point.Turn);
-		Points.Add(Point.Cancellation);
+		Points.Emplace(Point.Cancellation.X, Point.Cancellation.Y, Point.Cancellation.Z, Point.Limit.FadeAngle);
+		const FQuat4f Reference(Point.Limit.Reference);
+		Points.Emplace(Reference.X, Reference.Y, Reference.Z, Reference.W);
+		Points.Add(Point.Limit.Bounds);
 		if (bDirect) Points.Emplace(FVector3f(Point.Position - FVector(Position)), 0.f);
 	}
 
@@ -383,7 +450,8 @@ public:
 					FVector4f(Start, FMath::Max(Start, C->TurnFadeEnd), FMath::Clamp(C->TurnFadeStrength, 0.f, 1.f),
 						FMath::Max(0.f, C->TurnFadeRecovery)),
 					FVector4f(FadeStart, FMath::Clamp(C->CancellationFadeEnd, 0.f, FadeStart),
-						FMath::Clamp(C->CancellationFadeStrength, 0.f, 1.f), 0.f), bChanged});
+						FMath::Clamp(C->CancellationFadeStrength, 0.f, 1.f), 0.f),
+					VrmLightDirection::FRelativeLimit(*C), bChanged});
 			}
 		}
 	}
@@ -455,7 +523,7 @@ void UVrmLightDirectionComponent::OnUnregister()
 	Extension.Reset();
 	Sample.Reset();
 	bReceivedSample = bHasLightDirection = false;
-	TurnFade = CancellationFade = 0.f;
+	TurnFade = CancellationFade = OutOfRangeFade = 0.f;
 	LightDirection = FVector::ZeroVector;
 	LightStrength = 0.f;
 #endif
@@ -490,12 +558,27 @@ void UVrmLightDirectionComponent::TickComponent(float DeltaTime, ELevelTick Tick
 		if (LightDirection.SizeSquared2D() < 1.e-10)
 			Aim.Yaw = bReceivedSample ? TrackedAim.GetForwardVector().Rotation().Yaw : FallbackRotation.Yaw;
 		Aim.Pitch = FMath::Min(Aim.Pitch, -double(FMath::Clamp(MinElevation, -90.f, 90.f)));
-		Target = bReceivedSample ? FQuat::FindBetweenNormals(TrackedAim.GetForwardVector(), Aim.Vector()) * TrackedAim : Aim.Quaternion();
+		Target = Aim.Quaternion();
 	}
 	else if (Confidence == 0 && bReceivedSample)
 	{
 		Target = TrackedAim;
 	}
+
+	const VrmLightDirection::FRelativeLimit Limit(*this);
+	float RangeFade = Limit.FadeAngle >= 0 ? Limit.Constrain(Target, TrackedAim, Target, 1.f) : 0.f;
+	if (Limit.FadeAngle > 0 && bReceivedSample && !bSnap)
+	{
+		// A light can jump across the rear sector in one frame. Hide the reversal even at zero rotation speed.
+		const double Dot = FVector::DotProduct(TrackedAim.GetForwardVector(), Target.GetForwardVector());
+		const float Gap = float(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Dot, -1.0, 1.0))));
+		RangeFade = FMath::Max(RangeFade, FMath::SmoothStep(90.f, 150.f, Gap));
+		const float Decay = Confidence == 0 ? 0.f : (TurnFadeRecovery > 0 ? DeltaTime / TurnFadeRecovery : 1.f);
+		RangeFade = FMath::Max(RangeFade, OutOfRangeFade - Decay);
+	}
+	OutOfRangeFade = RangeFade;
+	if (bHasLightDirection && bReceivedSample)
+		Target = FQuat::FindBetweenNormals(TrackedAim.GetForwardVector(), Target.GetForwardVector()) * TrackedAim;
 
 	float Alpha = 1.f;
 	if (bReceivedSample && !bSnap)
@@ -508,10 +591,13 @@ void UVrmLightDirectionComponent::TickComponent(float DeltaTime, ELevelTick Tick
 			Alpha = 1.f - FMath::Exp(-Rate * Confidence * DeltaTime);
 		}
 	}
-	TrackedAim = FQuat::Slerp(TrackedAim, Target, Alpha);
+	const FQuat Prior = TrackedAim;
+	TrackedAim = FQuat::Slerp(Prior, Target, Alpha);
+	// A moving attachment can leave the interpolated direction outside the new bounds.
+	if (Limit.FadeAngle >= 0 && Alpha < 1.f) Limit.Constrain(TrackedAim, Prior, Target, Alpha);
 	const FQuat Rotation = TrackedAim * RotationOffset.Quaternion();
 	// Use the actual turn after interpolation, including local correction but excluding roll.
-	if (!bReceivedSample || bSnap || TurnFadeStrength <= 0)
+	if (bSkipCPURotation || !bReceivedSample || bSnap || TurnFadeStrength <= 0)
 		TurnFade = 0.f;
 	else if (DeltaTime > 0.f)
 	{
@@ -522,12 +608,13 @@ void UVrmLightDirectionComponent::TickComponent(float DeltaTime, ELevelTick Tick
 		TurnFade = FMath::Max(Fade, TurnFadeRecovery > 0 ? TurnFade - DeltaTime / TurnFadeRecovery : 0.f);
 	}
 	bReceivedSample |= bHasLightDirection;
-	if (!Rotation.Equals(GetComponentQuat(), 1.e-6)) SetWorldRotation(Rotation);
+	if (!bSkipCPURotation && !Rotation.Equals(GetComponentQuat(), 1.e-6))
+		SetWorldRotation(Rotation);
 #if ENABLE_DRAW_DEBUG
 	if (bDrawDebug)
 	{
 		const FVector Center = GetComponentLocation();
-		const FVector Axis = GetForwardVector() * 30.f;
+		const FVector Axis = Rotation.GetForwardVector() * 30.f;
 		DrawDebugDirectionalArrow(GetWorld(), Center - Axis, Center + Axis, 5.f, bHasLightDirection ? FColor::Green : FColor::Orange);
 	}
 #endif

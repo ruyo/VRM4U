@@ -1,6 +1,6 @@
 # Vrm Light Direction
 
-UE 5.6〜5.9 用の Scene Component です。コンポーネントの位置で複数の光の寄与を合成し、ローカル +X を光が進む方向に向けます。Directional Light と Lumen は不要です。最も強いライトの Actor を特定する機能はありません。
+UE 5.6〜5.9 用の Scene Component です。コンポーネントの位置で複数の光の寄与を合成し、既定ではローカル +X を光が進む方向に向けます。Directional Light と Lumen は不要です。最も強いライトの Actor を特定する機能はありません。
 
 ## 頭の影を首や肩に落とす
 
@@ -26,6 +26,33 @@ Skeletal Mesh
 | Direct Lights（既定） | 現在のメインビューの影描画前に計算 | Directional、Point、Spot、Rect の直接光を位置・明るさ・距離減衰・向きに応じて合成 |
 
 照明の変化をその描画で反映するには、親を **Direct Lights**、**Rotation Speed = 0** にし、子の **Use GPU Light Direction** をオンにします。補間を残したい場合は Rotation Speed を正の値にします。マテリアルや Custom ノードの変更は不要です。
+
+## ボーンを基準に影の向きを制限する
+
+**Vrm Light Direction → Relative Limits → Limit Relative Light Direction** をオンにします。基準は直接のアタッチ先のボーンまたはソケットです。ソケット名を指定しない場合は親コンポーネント、親がない場合はワールドの向きが基準です。**Skip CPU Rotation** をオンにしても GPU 追従中の影に適用されます。
+
+| 設定 | 初期値 | 動作 |
+|---|---|---|
+| Limit Relative Light Direction | オフ | 光の進行方向をアタッチ先の座標で制限 |
+| Reference Rotation Offset | (0, 0, 0) | ボーンの軸を補正。補正後の +X が Yaw 0°、Pitch 0° |
+| Min Yaw / Max Yaw | −90° / 90° | 左右の範囲。各値は −180°〜180° |
+| Min Pitch / Max Pitch | −90° / 90° | 上下の範囲。正は上向き、負は下向き |
+| Out of Range Mode | Clamp and Fade | Clamp は角度を制限。Clamp and Fade はさらに範囲外と反転時に影を薄くする |
+| Out of Range Fade Angle | 30° | 制限前後の方向の角度差がこの値に達すると影が消える |
+
+例として、顔の正面を +X に合わせて Yaw を −45°〜45° に制限します。Pitch が 0° のとき、進行方向の Yaw が 60° なら影は 45° にとどまります。**Clamp and Fade** と幅 30° を選ぶと、このとき濃さは 50% で、75° 以上で消えます。旋回や相殺による減衰もある場合、残る濃さを掛け合わせます。
+
+### 反転するときのフェード
+
+**Clamp and Fade** では、背面で左右の制限が切り替わる前に影が消えます。たとえば Yaw の範囲が ±170° なら、背面までの残り 10° のうち 8° で消え、左右の切り替えを挟む 4° は非表示です。設定した幅がさらに短ければ、先に消えます。
+
+光が一度に反対側に移った場合は、前の向きから制限後の目標方向への角度差が 90° を超えると減衰し、150° 以上で消えます。1 フレームで反転した場合はその描画で消えます。カメラカットでは前の向きによる減衰をリセットします。
+
+復帰には **MeshShadow Turn Fade → Turn Fade Recovery**（既定 0.2 秒）を使います。0 にすると範囲に戻った時点で復帰します。**Clamp** を選ぶと、この範囲制限による減衰と反転時の減衰を無効にできます。通常の旋回・光の相殺による減衰は独立して設定できます。
+
+- 対象は光が進む向きです。正面から当たる光を中心にしたい場合は、基準の +X を顔の後方に向けてください。
+- Min Elevation を適用した後に範囲を制限し、補間中も現在の範囲に収めます。消灯時の Fallback Rotation も制限します。Min が Max を超える軸は Min に固定します。
+- Rotation Offset と子の相対回転は制限の後に適用します。軸の調整には Reference Rotation Offset を使います。Blueprint の Light Direction は補正前の測定値です。
 
 ## 光が打ち消し合うときの動き
 
@@ -77,12 +104,20 @@ Skeletal Mesh
 
 同じ親の子キャプチャは設定を共有します。GPU 追従をオフにした場合は CPU 側の回転に合わせます。フェード量を投影データの既存の 8 列目（0 始まり）の W に格納し、受け側で法線・距離・視点による減衰と掛け合わせます。深度マップや Custom ノードの入力は変わりません。
 
+## コンポーネントの回転
+
+**Vrm Light Direction → Skip CPU Rotation** は既定でオフです。オンにすると CPU 側のコンポーネント回転だけが止まり、GPU 追従が有効な MeshShadow の投影は引き続き光方向に合わせて回転します。切り替えた時点の向きは維持されます。オフに戻すと、補間を続けていた光方向を次の更新で反映します。
+
+- 通常の子を回さず影だけを追従させたい場合は、親の **Skip CPU Rotation** をオン、子の **Use GPU Light Direction** をオンにします。親の Tick は有効のままにします。
+- **Skip CPU Rotation** をオン、**Use GPU Light Direction** をオフにすると、MeshShadow はキャプチャ自身の Transform で描画します。
+- 回転を止めても、Blueprint の測定値、デバッグ表示、追従の再開に使う非同期の読み戻しと補間は続きます。
+
 ## MeshShadow の追従とカメラカット
 
 **Vrm Mesh Shadow Capture → Use GPU Light Direction** で、キャプチャごとに切り替えられます。
 
 - **オン（既定）** では、選択した方式で取得した GPU 上の光方向から、投影位置と回転を更新します。頭ボーンの現在位置を中心に、子の相対位置と回転を反映します。通常の回転補間も GPU 上で行います。最短の追従にするには親の Rotation Speed を 0 にします。
-- **オフ** では、CPU に読み戻した結果で回転するコンポーネントと同じ位置・向きで描画します。ほかの子やデバッグ表示とタイミングを合わせたい場合に使います。
+- **オフ** では、キャプチャ自身の位置・向きで描画します。親の Skip CPU Rotation がオフなら、CPU に読み戻した光方向に追従します。ほかの子やデバッグ表示とタイミングを合わせたい場合に使います。
 - メッシュまでの間に有効な Vrm Light Direction がない場合、途中で位置・回転が Absolute の場合、初回など GPU データがまだない場合は、キャプチャ自身の Transform を使います。
 
 メインビューのカメラカットを検出すると、最初の測定結果を補間なしで反映します。その次の測定から通常の追従速度に戻ります。Direct Lights の GPU 追従はカットと同じ描画から新しい照明に追従します。TLV はカット直後の影に前の光方向を使います。MRQ でショットの先頭から合わせたい場合は Render Warm Up Frames を有効にして、描画を伴うウォームアップを入れてください。
@@ -93,6 +128,7 @@ Skeletal Mesh
 |---|---|---|
 | Light Source | Direct Lights | Direct Lights または TLV |
 | Sky Light Weight | 1 | TLV 選択時の Sky Light の方向成分に掛ける倍率。0 で TLV だけを使用 |
+| Skip CPU Rotation | オフ | 本体の回転をスキップ。GPU 追従中の影は回転を継続 |
 | Rotation Speed | 10 | 毎秒の追従率。0 で方向が明確な光に即時回転。初めて有効な方向を受け取ったときは補間を省略 |
 | Min Elevation | −90° | 光源の最低仰角。初期状態では制限なし。15° にすると水平光でも影を下向きに投影 |
 | Rotation Offset | (0, 0, 0) | 仰角調整後、またはフォールバック時に加えるローカル回転 |
@@ -102,7 +138,7 @@ Skeletal Mesh
 - **Has Light Direction** は十分な方向成分を取得できたかを返します。
 - **Light Direction** は補正前の光の進行方向をワールド空間の単位ベクトルで返します。光源側を知りたい場合は符号を反転します。無効時はゼロです。
 - **Light Strength** は方向成分の大きさを表す相対値です。均一な光や逆方向の光が相殺されると、明るい場所でも小さくなります。
-- **Get Forward Vector** とデバッグ矢印は CPU 側で補正・補間した方向です。GPU 追従中の影とは更新タイミングが異なります。
+- **Get Forward Vector** は本体の向きです。**Draw Debug** は本体の回転を止めても CPU 側で補正・補間した光方向を表示します。GPU 追従中の影とは更新タイミングが異なります。
 
 ## 描画条件と制限
 
@@ -117,7 +153,7 @@ Skeletal Mesh
 
 ## 検証
 
-Win64 / D3D12 / SM6 のエディターで `VRM4U.Render.LightDirection` と `VRM4U.Render.MeshShadowCapture` を実行します。前者は新規マップを作るため、独立したテストプロセスで実行してください。ライトを挟む2点の向き、子の位置、仰角、補助ビュー、光源の移動、一方の登録解除、回転補正、消灯時の復帰、同じ強さの2灯の合成と相殺を確認します。VRoidSimple を使って GPU 追従の切り替え、カメラカット時の方向維持と補間再開、両方の描画方式の深度も確認します。平行光源に対する点光源の横移動、方向保持の開始と解除、相殺と回転を組み合わせた影の濃さ、真上の通過、消灯後の補間、回転速度に応じたフェード量と復帰時間、実際の受け側マテリアルでの影の濃さも含みます。
+Win64 / D3D12 / SM6 のエディターで `VRM4U.Render.LightDirection` と `VRM4U.Render.MeshShadowCapture` を実行します。前者は新規マップを作るため、独立したテストプロセスで実行してください。ライトを挟む2点の向き、子の位置、仰角、補助ビュー、光源の移動、一方の登録解除、回転補正、消灯時の復帰、同じ強さの2灯の合成と相殺を確認します。VRoidSimple を使って GPU 追従の切り替え、カメラカット時の方向維持と補間再開、両方の描画方式の深度も確認します。平行光源に対する点光源の横移動、方向保持の開始と解除、相殺と回転を組み合わせた影の濃さ、真上の通過、消灯後の補間、回転速度に応じたフェード量と復帰時間、実際の受け側マテリアルでの影の濃さも含みます。ボーンへの取り付け、基準軸の補正、上下左右の角度制限、背面通過と急反転での消失・復帰、CPU 回転の切り替えも確認します。
 
 実装を確認した主なエンジンソースは UE 5.6〜5.9 の `Engine/Source/Runtime/` 以下にあります。
 
@@ -126,5 +162,7 @@ Win64 / D3D12 / SM6 のエディターで `VRM4U.Render.LightDirection` と `VRM
 - `RenderCore/Public/RenderGraphBuilder.h`、`RenderGraphDefinitions.h`、`RenderGraphResources.h`、`RenderGraphUtils.h`
 - `RHI/Public/RHIGPUReadback.h`、`Core/Public/HAL/IConsoleManager.h`
 - `Core/Public/Math/Quat.h`、`Core/Private/Math/UnrealMath.cpp`
+
+UE 5.8 のアタッチ先の確認には `Engine/Source/Runtime/Engine/Classes/Components/SceneComponent.h`、`SkinnedMeshComponent.h` と `Engine/Source/Runtime/Engine/Private/Components/SceneComponent.cpp`、`SkinnedMeshComponent.cpp` を使用しました。
 
 UE 5.8 の `Engine/Shaders/Private/` では `Quaternion.ush`、`SHCommon.ush`、`TranslucencyVolumeInjectionCommon.ush`、`Common.ush` を確認しました。

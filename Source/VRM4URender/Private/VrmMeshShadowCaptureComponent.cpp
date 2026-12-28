@@ -171,33 +171,51 @@ class FVrmMeshShadowCaptureExtension final : public FWorldSceneViewExtension
 	}
 
 #if VRM_MESH_SHADOW_GPU_LIGHT
-	static bool BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
-		VrmMeshShadowCapture::FRequest& Request)
+	static const UVrmLightDirectionComponent* FindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh)
 	{
 		for (const USceneComponent* Node = &Capture; Node && Node != &Mesh; Node = Node->GetAttachParent())
 		{
 			if (const auto* Light = Cast<UVrmLightDirectionComponent>(Node))
-			{
-				if (Light->IsComponentTickEnabled())
-				{
-					const float Turn = Light->TurnFade * FMath::Clamp(Light->TurnFadeStrength, 0.f, 1.f);
-					Request.ShadowFade = 1.f - (1.f - Turn) * (1.f - Light->CancellationFade);
-					if (!Capture.bUseGPULightDirection) return false;
-					Request.Light = Light->Sample;
-					Request.Pivot = Light->GetComponentLocation();
-					Request.PivotRotation = Light->GetComponentQuat();
-					return Request.Light && Light->LightSource == EVrmLightDirectionSource::DirectLights;
-				}
-				break;
-			}
+				return Light->IsComponentTickEnabled() ? Light : nullptr;
 			// Replacing the ancestor rotation is valid only for a rigid chain.
 			if (Node->IsUsingAbsoluteRotation() || Node->IsUsingAbsoluteLocation()) break;
 		}
-		return false;
+		return nullptr;
+	}
+
+	static bool BindLight(const UVrmMeshShadowCaptureComponent& Capture, const USkinnedMeshComponent& Mesh,
+		VrmMeshShadowCapture::FRequest& Request)
+	{
+		const auto* Light = FindLight(Capture, Mesh);
+		if (!Light) return false;
+		const float Turn = Light->TurnFade * FMath::Clamp(Light->TurnFadeStrength, 0.f, 1.f);
+		Request.ShadowFade = 1.f - (1.f - Turn) * (1.f - Light->CancellationFade) * (1.f - Light->OutOfRangeFade);
+		if (!Capture.bUseGPULightDirection) return false;
+		Request.Light = Light->Sample;
+		Request.Pivot = Light->GetComponentLocation();
+		Request.PivotRotation = Light->GetComponentQuat();
+		return Request.Light && Light->LightSource == EVrmLightDirectionSource::DirectLights;
 	}
 #endif
 
 public:
+#if ENABLE_DRAW_DEBUG && VRM_MESH_SHADOW_GPU_LIGHT
+	static void AdjustDebugProjector(const UVrmMeshShadowCaptureComponent& Capture, FVector& Origin, FQuat& Rotation)
+	{
+		if (!Capture.bUseGPULightDirection) return;
+		const auto* Mesh = FindMeshAncestor(Capture);
+		const auto* Light = Mesh ? FindLight(Capture, *Mesh) : nullptr;
+		if (!Light || !Light->bSkipCPURotation || !Light->Sample) return;
+
+		// Mirror the shader's pivot correction using the latest CPU sample, without moving the hierarchy.
+		const FQuat Aim = Light->TrackedAim * Light->RotationOffset.Quaternion();
+		const FQuat Delta = Aim * Light->GetComponentQuat().Inverse();
+		const FVector Pivot = Light->GetComponentLocation();
+		Origin = Pivot + Delta.RotateVector(Origin - Pivot);
+		Rotation = Delta * Rotation;
+	}
+#endif
+
 	FVrmMeshShadowCaptureExtension(const FAutoRegister& AutoReg, UWorld* World) : FWorldSceneViewExtension(AutoReg, World) {}
 
 	static TSharedPtr<FVrmMeshShadowCaptureExtension, ESPMode::ThreadSafe> Add(UVrmMeshShadowCaptureComponent* Component)
@@ -408,10 +426,16 @@ void UVrmMeshShadowCaptureComponent::TickComponent(float DeltaTime, ELevelTick T
 #if ENABLE_DRAW_DEBUG
 	if (bEnabled && bDrawFrustum)
 	{
-		const FVector Center = GetComponentLocation() + GetForwardVector() * ((NearPlane + FarPlane) * 0.5);
+		FVector Origin = GetComponentLocation();
+		FQuat Rotation = GetComponentQuat();
+#if VRM_MESH_SHADOW_GPU_LIGHT
+		FVrmMeshShadowCaptureExtension::AdjustDebugProjector(*this, Origin, Rotation);
+#endif
+		const FVector Forward = Rotation.GetForwardVector();
+		const FVector Center = Origin + Forward * ((NearPlane + FarPlane) * 0.5);
 		const FVector Extent(FMath::Abs(FarPlane - NearPlane) * 0.5, OrthoWidth * 0.5, OrthoWidth * 0.5);
-		DrawDebugBox(GetWorld(), Center, Extent, GetComponentQuat(), FColor::Cyan);
-		DrawDebugDirectionalArrow(GetWorld(), Center - GetForwardVector() * Extent.X, Center + GetForwardVector() * Extent.X, 4.f, FColor::Yellow);
+		DrawDebugBox(GetWorld(), Center, Extent, Rotation, FColor::Cyan);
+		DrawDebugDirectionalArrow(GetWorld(), Center - Forward * Extent.X, Center + Forward * Extent.X, 4.f, FColor::Yellow);
 	}
 #endif
 }

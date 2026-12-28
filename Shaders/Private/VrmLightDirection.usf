@@ -98,6 +98,47 @@ float4 TransportAim(float4 previousAim, float3 target)
 	return QuatMultiply(normalize(float4(axis, w)), previousAim);
 }
 
+// Bounds in degrees relative to the attachment, before the projector's local correction.
+float2 LocalAngles(float4 aim, float4 reference, float4 bounds)
+{
+	float3 ray = QuatRotateVector(aim, float3(1,0,0));
+	float3 localRay = QuatRotateVector(QuatConjugate(reference), ray);
+	float yaw = dot(localRay.xy, localRay.xy) < 1.e-10 ? 0 : degrees(atan2(localRay.y, localRay.x));
+	float pitch = degrees(atan2(localRay.z, length(localRay.xy)));
+	if (abs(yaw) > 179.9999) yaw = 180;
+	float midYaw = .5 * (bounds.x + bounds.y);
+	if (yaw - midYaw > 180) yaw -= 360;
+	if (yaw - midYaw < -180) yaw += 360;
+	return float2(yaw, pitch);
+}
+
+float LimitAim(inout float4 aim, float4 reference, float4 bounds, float fadeAngle,
+	float4 prior, float4 goal, float alpha)
+{
+	float2 angles = LocalAngles(aim, reference, bounds);
+	float2 limited = clamp(angles, bounds.xz, bounds.yw);
+	float span = bounds.y - bounds.x;
+	if (alpha < 1 && span >= 180 && span < 360)
+	{
+		float fromYaw = LocalAngles(prior, reference, bounds).x;
+		float toYaw = LocalAngles(goal, reference, bounds).x;
+		if (abs(toYaw - fromYaw) >= 179.9999)
+			limited.x = clamp(lerp(fromYaw, toYaw, alpha), bounds.x, bounds.y);
+	}
+	if (all(limited == angles)) return 0;
+	float3 ray = QuatRotateVector(aim, float3(1,0,0));
+	float2 s, c;
+	sincos(radians(limited), s, c);
+	float3 target = QuatRotateVector(reference, float3(c.y*c.x, c.y*s.x, s.y));
+	aim = TransportAim(aim, target);
+	if (fadeAngle <= 0) return 0;
+	float angle = degrees(2 * asin(saturate(.5 * length(ray - target))));
+	// Fully hide the shadow over the last fifth of the gap to the yaw seam.
+	float rearWidth = .4 * (360 - (bounds.y - bounds.x));
+	float rearFade = rearWidth > 0 ? smoothstep(0, rearWidth, abs(angles.x - limited.x)) : 0;
+	return max(rearFade, smoothstep(0, fadeAngle, angle));
+}
+
 float Response(float speed, float confidence, float fallbackSpeed)
 {
 	if (confidence == 0) return 0;
@@ -114,9 +155,9 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 {
 #if VRM_DIRECT_LIGHTS
 	uint i = Group.x;
-	uint base = 8*i;
+	uint base = 10*i;
 	float4 high = Points[base];
-	FDFVector3 origin = MakeDFVector3(high.xyz, Points[base+7].xyz);
+	FDFVector3 origin = MakeDFVector3(high.xyz, Points[base+9].xyz);
 	float4 sum = 0;
 	[loop]
 	for (uint j = Lane; j < LightCount; j += 64)
@@ -134,7 +175,7 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 #else
 	uint i = Id.x;
 	if (i >= PointCount) return;
-	uint base = 7*i;
+	uint base = 9*i;
 	float4 sum = MeasureLight(Points[base]);
 #endif
 	// W accumulates the magnitudes before cancellation. Darkness (-1) returns to
@@ -145,7 +186,7 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 	float4 aim = Points[base+2];
 	float4 settings = Points[base+3]; // max pitch, response rate, fallback yaw, previous index
 	float4 stability = Points[base+4]; // hold, slowdown, fallback speed, release
-	float4 cancellation = Points[base+6]; // fade start, fade end, maximum fade
+	float4 cancellation = Points[base+6]; // fade start, fade end, maximum fade, relative fade angle
 	int prev = int(settings.w);
 	float4 prior = 0, history = 0;
 	if (prev >= 0)
@@ -191,14 +232,34 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 		}
 		float pitch = min(atan2(d.z, length(d.xy)), settings.x);
 		aim = QuatMultiply(QuatFromAxisAngle(float3(0,0,1), yaw), QuatFromAxisAngle(float3(0,-1,0), pitch));
-		if (tracked) aim = TransportAim(prior, QuatRotateVector(aim, float3(1,0,0)));
 	}
-	if (tracked)
-		aim = QuatSlerpPrecise(prior, aim, Response(settings.y, confidence, stability.z));
+	else if (confidence == 0 && tracked) aim = prior;
+
+	float4 turn = Points[base+5];
+	float rangeFade = 0;
+	if (cancellation.w >= 0)
+	{
+		rangeFade = LimitAim(aim, Points[base+7], Points[base+8], cancellation.w, prior, aim, 1);
+		if (cancellation.w > 0 && tracked && settings.y >= 0)
+		{
+			float3 before = QuatRotateVector(prior, float3(1,0,0));
+			float3 target = QuatRotateVector(aim, float3(1,0,0));
+			float gap = degrees(acos(clamp(dot(before, target), -1.0, 1.0)));
+			rangeFade = max(rangeFade, smoothstep(90, 150, gap));
+			float decay = confidence == 0 ? 0 : (turn.w > 0 ? DeltaSeconds / turn.w : 1);
+			rangeFade = max(rangeFade, history.w - decay);
+		}
+	}
+	if (tracked && confidence > 0) aim = TransportAim(prior, QuatRotateVector(aim, float3(1,0,0)));
+	float alpha = tracked ? Response(settings.y, confidence, stability.z) : 1;
+	float4 goal = aim;
+	if (tracked) aim = QuatSlerpPrecise(prior, goal, alpha);
 	aim = normalize(aim);
+	// Enforce the current bone's bounds even if interpolation started in another frame.
+	if (cancellation.w >= 0 && alpha < 1)
+		LimitAim(aim, Points[base+7], Points[base+8], 0, prior, goal, alpha);
 	// Retain the uncorrected frame so a local offset is never integrated twice.
 	float4 rotation = normalize(QuatMultiply(aim, offset));
-	float4 turn = Points[base+5]; // start and end in degrees/s, maximum fade, recovery seconds
 	float fade = 0;
 	if (tracked && settings.y >= 0 && turn.z > 0)
 	{
@@ -214,6 +275,6 @@ void MainCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint Lane 
 	}
 	Rotations[3*i] = rotation;
 	Rotations[3*i+1] = tracked || confidence > 0 ? aim : 0;
-	float shadowFade = 1 - (1 - fade * turn.z) * (1 - cancellationFade);
-	Rotations[3*i+2] = float4(fade, shadowFade, float(holding), 0);
+	float shadowFade = 1 - (1 - fade * turn.z) * (1 - cancellationFade) * (1 - rangeFade);
+	Rotations[3*i+2] = float4(fade, shadowFade, float(holding), rangeFade);
 }

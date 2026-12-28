@@ -31,7 +31,8 @@ public:
 	bool bEnabled = true;
 
 	/** Use the current Direct Lights or previous TLV sample from a Vrm Light Direction ancestor (UE 5.6-5.9).
-	 * Disable to project from the scene component transform, including its CPU readback latency. */
+	 * GPU projection still rotates when Skip CPU Rotation is enabled on the ancestor.
+	 * Disable to project from the scene component transform. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mesh Shadow Capture", meta=(DisplayName="Use GPU Light Direction"))
 	bool bUseGPULightDirection = true;
 

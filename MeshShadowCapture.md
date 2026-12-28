@@ -19,6 +19,8 @@ return VrmSampleMeshShadowMap(ShadowDepth, ShadowProjectionData, WSToDF(LWCWorld
 
 UE 5.6〜5.9 で [Vrm Light Direction](LightDirection.md) の子にすると、**Use GPU Light Direction**（既定オン）が使えます。オンでは親の **Light Source** が **Direct Lights**（既定）ならその描画で求めた直接光の方向を、**TLV** なら前回の光方向を使います。照明の変化に即座に追従させる場合は **Direct Lights** と **Rotation Speed = 0** を選びます。オフではキャプチャ自身の Transform で描きます。どちらでもマテリアルと Custom ノードは共通です。カメラカット時は最初の測定結果を補間なしで反映します。
 
+ボーン相対の角度制限と反転時のフェードは、親の **Vrm Light Direction → Relative Limits** で設定します。**Limit Relative Light Direction** をオンにして **Clamp and Fade** を選ぶと、背面で左右が切り替わるときに影が消えます。
+
 照明の向きが急に変わるときの影の濃さは、親の **Vrm Light Direction → MeshShadow Turn Fade** で設定します。既定では秒速 180° から薄くなり、秒速 720° 以上で通常の 25% の濃さになります。**Turn Fade Strength** を 0 にすると無効です。光が相殺されている間の影の濃さは **MeshShadow Cancellation Fade** で調整します。向きが止まっても相殺による減衰は残ります。保持を解除する割合は **Stabilization → Hold Release Threshold** で変更できます。[調整項目と相殺時の動作](LightDirection.md) を参照してください。既存の Custom ノードもシェーダーの再コンパイルで反映されます。
 
 ### 近くの面だけに影を落とす
@@ -97,7 +99,7 @@ Surface マテリアルは Used with Skeletal Mesh を有効にしてくださ�
 - 1コンポーネントにつき ShadowDepth（既定 1024×1024、R32f、手前ほど大きい正規化深度）と ShadowProjectionData（10×64、RGBA32f）を自動生成します。手動で RT を指定すると指定サイズ・形式に初期化します。別の出力や別キャラと同じ RT を共有しないでください。
 - Capture Every Frame と Update When Not Rendered は通常描画・MRQ ともに常時オンです。親メッシュの描画履歴にかかわらず、毎フレーム最初の対応ビューの BasePass 前に更新します。親自身のアニメーションやスキニング更新は強制しません。
 - 同じフレーム内の複数ビューでは結果を共有します。対象メッシュが変わったときや Capture Shadow を呼んだときは同じフレーム内でも再取得します。影の出力を止めるには Enabled をオフにします。
-- Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。
+- Draw Frustum は投影範囲と方向、Preview Shadow Depth はゲーム画面の左上に深度を表示します。GPU 追従時は親の Skip CPU Rotation をオンにしても、Draw Frustum は読み戻した光方向で投影範囲を表示します。実際の影より数フレーム遅れることがあります。
 - GPU Skin Cache、Mesh Deformer、インライン GPU スキニングに対応します。UE が親メッシュに選んだ描画経路を使います。Skin Cache なしで使う場合は、プロジェクトでインライン GPU スキニング用シェーダーのコンパイルを有効にしてください。CPU スキニングと Nanite メッシュは対象外です。
 - UE 5.5 の Skin Cache は同じフレーム内で変更したボーンの位置を次の描画に反映しないことがあります。Capture Shadow は親の Skin Cache を強制更新しません。
 - MeshShadow 単体の検証は描画可能な UE エディタで `Automation RunTests VRM4U.Render.MeshShadowCapture` を実行します。

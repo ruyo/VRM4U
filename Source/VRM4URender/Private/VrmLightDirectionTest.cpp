@@ -168,6 +168,8 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Mesh->RegisterComponent();
 	Mesh->SetWorldLocation(-Asset->GetBounds().Origin);
 	auto* Sensor = NewObject<UVrmLightDirectionComponent>(MeshActor);
+	TestFalse(TEXT("Attachment limits default to off"), Sensor->bLimitRelativeLightDirection);
+	TestFalse(TEXT("Skip CPU Rotation defaults to off"), Sensor->bSkipCPURotation);
 	TestTrue(TEXT("Direct Lights is the default"), Sensor->LightSource == EVrmLightDirectionSource::DirectLights);
 	Sensor->LightSource = EVrmLightDirectionSource::TLV;
 	Sensor->SetupAttachment(Mesh);
@@ -252,7 +254,10 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Check(Original, FVector(-FMath::Sqrt(.75), 0, -.5));
 	TestTrue(TEXT("GPU projection leaves transform alone"), Sensor->GetForwardVector().Equals(FVector::ForwardVector));
 
-	// A single capture must see changed lights even with an unticked sensor and a TLV sibling.
+	// Keep the scene hierarchy stationary while the GPU projector tracks the light.
+	Sensor->bSkipCPURotation = true;
+	const FQuat FixedRotation = Sensor->GetComponentQuat();
+	const FVector FixedLocation = Original->GetComponentLocation();
 	Sensor->LightSource = EVrmLightDirectionSource::DirectLights;
 	Sensor->MinElevation = -90;
 	auto Probe = [&](FVector Expected, bool bCut = false)
@@ -277,8 +282,20 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	CheckFade(.75f);
 	for (int32 I = 0; I < 6; ++I) Capture();
 	CheckFade(.375f);
-	for (int32 I = 0; I < 6; ++I) Capture();
+	for (int32 I = 0; I < 6; ++I)
+	{
+		Capture();
+		Tick(Sensor);
+	}
 	CheckFade(0);
+	TestTrue(TEXT("Readback still tracks the light"), Sensor->LightDirection.Equals(Y, .025));
+	TestTrue(TEXT("Disabled rotation preserves the component"), Sensor->GetComponentQuat().Equals(FixedRotation, 1.e-6));
+	TestTrue(TEXT("Disabled rotation preserves the child"), Original->GetComponentLocation().Equals(FixedLocation, .01));
+	Check(Original, Y);
+	Check(BuiltIn, Y);
+	Sensor->bSkipCPURotation = false;
+	Tick(Sensor);
+	TestTrue(TEXT("Re-enabling rotation follows the current light"), Sensor->GetForwardVector().Equals(Y, .025));
 	Sensor->TurnFadeStrength = .4f;
 	Sensor->TurnFadeStart = 3600;
 	Sensor->TurnFadeEnd = 7200;
@@ -502,6 +519,135 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 		bCpuFaded = CpuRows.Num() >= 10 && FMath::IsNearlyEqual(CpuRows[8].A, .8f, .003f);
 	}
 	TestTrue(TEXT("CPU-tracked capture receives cancellation fade"), bCpuFaded);
+
+	// Cancel the actual bone basis and add 30 degrees in world yaw. Absolute sensor rotation must not feed back.
+	Sun->UnregisterComponent();
+	const FName Bone = Mesh->GetBoneName(Mesh->GetNumBones() / 2);
+	if (!TestTrue(TEXT("Attach sensor to bone"), !Bone.IsNone() &&
+		Sensor->AttachToComponent(Mesh, FAttachmentTransformRules::KeepWorldTransform, Bone))) return false;
+	Sensor->SetWorldLocation(FVector::ZeroVector);
+	Sensor->RotationOffset = FRotator::ZeroRotator;
+	Original->SetRelativeLocationAndRotation(FVector(-300, 0, 0), FRotator::ZeroRotator);
+	Original->bUseGPULightDirection = true;
+	Sensor->bSkipCPURotation = true;
+	TestTrue(TEXT("Default range mode hides reversals"), Sensor->OutOfRangeMode == EVrmLightOutOfRangeMode::ClampAndFade);
+	Sensor->OutOfRangeMode = EVrmLightOutOfRangeMode::Clamp;
+	Sensor->TurnFadeRecovery = 0;
+	Sensor->bLimitRelativeLightDirection = true;
+	Sensor->MinYaw = -35;
+	Sensor->MaxYaw = 45;
+	Sensor->MinPitch = -20;
+	Sensor->MaxPitch = 25;
+	Sensor->ReferenceRotationOffset = (Mesh->GetSocketQuaternion(Bone).Inverse() * FRotator(0, 30, 0).Quaternion()).Rotator();
+	auto SetRay = [&](double Pitch, double Yaw)
+	{
+		Light->SetWorldLocation(Sensor->GetComponentLocation() - 200 * FRotator(Pitch, Yaw, 0).Vector());
+	};
+	SetRay(0, 90);
+	const FVector LimitedYaw = FRotator(0, 75, 0).Vector();
+	Probe(LimitedYaw, true);
+	CheckFade(0);
+	Sensor->OutOfRangeMode = EVrmLightOutOfRangeMode::ClampAndFade;
+	Probe(LimitedYaw);
+	CheckFade(.5f);
+	Sensor->bSkipCPURotation = false;
+	for (int32 I = 0; I < 12; ++I)
+	{
+		Capture();
+		Tick(Sensor);
+		if (Sensor->LightDirection.Y > .999) break;
+	}
+	TestTrue(TEXT("Raw ray remains available"), Sensor->LightDirection.Y > .999);
+	TestTrue(TEXT("CPU uses bone-space yaw"), Sensor->GetForwardVector().Equals(LimitedYaw, .002));
+	Original->bUseGPULightDirection = false;
+	Probe(LimitedYaw);
+	CheckFade(.5f);
+	Original->bUseGPULightDirection = true;
+	SetRay(40, 30);
+	Probe(FRotator(25, 30, 0).Vector());
+	CheckFade(.5f);
+	SetRay(-55, 30);
+	Probe(FRotator(-20, 30, 0).Vector());
+	CheckFade(1);
+	SetRay(0, -15);
+	Probe(FRotator(0, -5, 0).Vector());
+	Sensor->OutOfRangeFadeAngle = 20;
+	Capture();
+	CheckFade(.5f);
+	SetRay(0, 30);
+	Probe(FRotator(0, 30, 0).Vector());
+	CheckFade(0);
+
+	// Even at low speed the moving reference must bound the interpolated result.
+	Sensor->RotationSpeed = .1f;
+	Mesh->SetWorldRotation(FRotator(0, 60, 0));
+	Sensor->SetWorldLocation(FVector::ZeroVector);
+	Probe(FRotator(0, 55, 0).Vector());
+	CheckFade(1);
+	// The short arc from +120 to -120 goes through the excluded rear sector.
+	Sensor->MinYaw = -120;
+	Sensor->MaxYaw = 120;
+	Sensor->OutOfRangeMode = EVrmLightOutOfRangeMode::Clamp;
+	Sensor->RotationSpeed = 10;
+	SetRay(0, -150);
+	Probe(FRotator(0, -150, 0).Vector(), true);
+	SetRay(0, -30);
+	for (int32 I = 0; I < 6; ++I) Capture();
+	const FVector Crossing = ProjectedRay();
+	TestTrue(FString::Printf(TEXT("Yaw interpolation travels through the allowed sector %s"), *Crossing.ToString()), Crossing.Y > .5);
+
+	// The bone reference now faces world +Y. Cross the rear seam, then jump straight across it.
+	Sensor->OutOfRangeMode = EVrmLightOutOfRangeMode::ClampAndFade;
+	Sensor->OutOfRangeFadeAngle = 30;
+	Sensor->TurnFadeRecovery = .2f;
+	Sensor->RotationSpeed = 0;
+	Sensor->MinYaw = -90;
+	Sensor->MaxYaw = 90;
+	SetRay(0, 180);
+	Probe(X, true);
+	CheckFade(0);
+	SetRay(0, -165);
+	Probe(X);
+	CheckFade(.5f);
+	SetRay(0, -91);
+	Probe(X);
+	CheckFade(1);
+	SetRay(0, -89);
+	Probe(FVector::ForwardVector);
+	CheckFade(1);
+	SetRay(0, 0);
+	for (int32 I = 0; I < 6; ++I) Capture();
+	CheckFade(.5f);
+	for (int32 I = 0; I < 6; ++I) Capture();
+	CheckFade(0);
+	SetRay(0, 180);
+	Probe(X);
+	CheckFade(1);
+	SetRay(0, 0);
+	Probe(FVector::ForwardVector, true);
+	CheckFade(0);
+
+	// A 30-degree fade must finish before the seam even with only 10 degrees of headroom.
+	Sensor->MinYaw = -170;
+	Sensor->MaxYaw = 170;
+	SetRay(0, -91);
+	Probe(FRotator(0, -100, 0).Vector(), true);
+	CheckFade(1);
+	SetRay(0, -89);
+	Probe(FRotator(0, -80, 0).Vector());
+	CheckFade(1);
+
+	// TLV uses the same relative limits on the next draw, including when the bounds collapse to one ray.
+	Sensor->LightSource = EVrmLightDirectionSource::TLV;
+	Sensor->MinYaw = Sensor->MaxYaw = 10;
+	Sensor->MinPitch = Sensor->MaxPitch = -10;
+	Capture(true);
+	Probe(FRotator(-10, 100, 0).Vector());
+	Sensor->LightSource = EVrmLightDirectionSource::DirectLights;
+	SetRay(0, 30);
+	Sensor->bLimitRelativeLightDirection = false;
+	Probe(FRotator(0, 30, 0).Vector(), true);
+	CheckFade(0);
 	return true;
 }
 #endif

@@ -17,7 +17,16 @@ enum class EVrmLightDirectionSource : uint8
 	DirectLights UMETA(DisplayName="Direct Lights")
 };
 
-/** Rotates local +X along incoming light at this component's location (UE 5.6-5.9).
+UENUM(BlueprintType)
+enum class EVrmLightOutOfRangeMode : uint8
+{
+	/** Keep the shadow at the nearest allowed direction. */
+	Clamp UMETA(DisplayName="Clamp"),
+	/** Fade outside the limits and hide direction reversals. Turn Fade Recovery controls the return. */
+	ClampAndFade UMETA(DisplayName="Clamp and Fade")
+};
+
+/** Optionally rotates local +X along incoming light at this component's location (UE 5.6-5.9).
  * Attach to a bone and place the shadow projector behind it on local -X. */
 UCLASS(BlueprintType, ClassGroup=VRM4U, meta=(BlueprintSpawnableComponent))
 class VRM4URENDER_API UVrmLightDirectionComponent : public USceneComponent
@@ -30,6 +39,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction")
 	EVrmLightDirectionSource LightSource = EVrmLightDirectionSource::DirectLights;
 
+	/** Skip applying the light rotation to this component on the CPU.
+	 * MeshShadow still rotates on the GPU when Use GPU Light Direction is enabled. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(DisplayName="Skip CPU Rotation"))
+	bool bSkipCPURotation = false;
+
 	/** Multiplier on the directional part of the Sky Light. Zero uses only local TLV lighting. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0", EditCondition="LightSource == EVrmLightDirectionSource::TLV"))
 	float SkyLightWeight = 1.f;
@@ -37,6 +51,33 @@ public:
 	/** Exponential response rate per second. Zero snaps to clear signals. Cancellation and darkness still use stabilization. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0"))
 	float RotationSpeed = 10.f;
+
+	/** Limit the light ray (+X) relative to the attached bone or socket, before Rotation Offset. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits")
+	bool bLimitRelativeLightDirection = false;
+
+	/** Local correction for the bone's axes. Without a parent, the reference is world space. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(EditCondition="bLimitRelativeLightDirection"))
+	FRotator ReferenceRotationOffset = FRotator::ZeroRotator;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(ClampMin="-180", ClampMax="180", Units="deg", EditCondition="bLimitRelativeLightDirection"))
+	float MinYaw = -90.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(ClampMin="-180", ClampMax="180", Units="deg", EditCondition="bLimitRelativeLightDirection"))
+	float MaxYaw = 90.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(ClampMin="-90", ClampMax="90", Units="deg", EditCondition="bLimitRelativeLightDirection"))
+	float MinPitch = -90.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(ClampMin="-90", ClampMax="90", Units="deg", EditCondition="bLimitRelativeLightDirection"))
+	float MaxPitch = 90.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(EditCondition="bLimitRelativeLightDirection"))
+	EVrmLightOutOfRangeMode OutOfRangeMode = EVrmLightOutOfRangeMode::ClampAndFade;
+
+	/** Angle beyond the limits for a full fade. The shadow always disappears before the rear yaw boundary switches sides. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Relative Limits", meta=(ClampMin="0.1", ClampMax="180", Units="deg", EditCondition="bLimitRelativeLightDirection && OutOfRangeMode == EVrmLightOutOfRangeMode::ClampAndFade"))
+	float OutOfRangeFadeAngle = 30.f;
 
 	/** Hold the last reliable orientation when lights cancel, and slow down near cancellation. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|Stabilization")
@@ -83,7 +124,7 @@ public:
 	float TurnFadeEnd = 720.f;
 
 	/** Seconds to restore full shadow intensity after a maximum fade. Zero restores immediately. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", Units="s", EditCondition="TurnFadeStrength > 0"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction|MeshShadow Turn Fade", meta=(ClampMin="0", Units="s", EditCondition="TurnFadeStrength > 0 || (bLimitRelativeLightDirection && OutOfRangeMode == EVrmLightOutOfRangeMode::ClampAndFade)"))
 	float TurnFadeRecovery = 0.2f;
 
 	/** Minimum light-source elevation above the horizon. Use -90 to allow light from below. */
@@ -128,4 +169,5 @@ private:
 	bool bReceivedSample = false;
 	float TurnFade = 0.f;
 	float CancellationFade = 0.f;
+	float OutOfRangeFade = 0.f;
 };
