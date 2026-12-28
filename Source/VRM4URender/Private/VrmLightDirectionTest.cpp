@@ -39,6 +39,7 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	auto MakeSensor = [&](FVector Position)
 	{
 		auto* Sensor = NewObject<UVrmLightDirectionComponent>(Actor);
+		Sensor->LightSource = EVrmLightDirectionSource::TLV;
 		Sensor->SetupAttachment(Root);
 		Sensor->SkyLightWeight = 0;
 		Sensor->RotationSpeed = 0;
@@ -167,6 +168,8 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	Mesh->RegisterComponent();
 	Mesh->SetWorldLocation(-Asset->GetBounds().Origin);
 	auto* Sensor = NewObject<UVrmLightDirectionComponent>(MeshActor);
+	TestTrue(TEXT("Direct Lights is the default"), Sensor->LightSource == EVrmLightDirectionSource::DirectLights);
+	Sensor->LightSource = EVrmLightDirectionSource::TLV;
 	Sensor->SetupAttachment(Mesh);
 	Sensor->SetRelativeLocation(Asset->GetBounds().Origin);
 	Sensor->RotationSpeed = 0;
@@ -250,7 +253,6 @@ bool FVrmLightDirectionTest::RunTest(const FString&)
 	TestTrue(TEXT("GPU projection leaves transform alone"), Sensor->GetForwardVector().Equals(FVector::ForwardVector));
 
 	// A single capture must see changed lights even with an unticked sensor and a TLV sibling.
-	TestTrue(TEXT("TLV remains the default"), Sensor->LightSource == EVrmLightDirectionSource::TLV);
 	Sensor->LightSource = EVrmLightDirectionSource::DirectLights;
 	Sensor->MinElevation = -90;
 	auto Probe = [&](FVector Expected, bool bCut = false)

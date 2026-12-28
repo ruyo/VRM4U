@@ -22,8 +22,8 @@ Skeletal Mesh
 
 | Light Source | GPU 追従時の影 | 光方向の求め方 |
 |---|---|---|
-| TLV（既定） | 前回のメインビューの結果を使用 | 半透明用の照明ボリュームと Sky Light の方向成分を合成 |
-| Direct Lights | 現在のメインビューの影描画前に計算 | Directional、Point、Spot、Rect の直接光を位置・明るさ・距離減衰・向きに応じて合成 |
+| TLV | 前回のメインビューの結果を使用 | 半透明用の照明ボリュームと Sky Light の方向成分を合成 |
+| Direct Lights（既定） | 現在のメインビューの影描画前に計算 | Directional、Point、Spot、Rect の直接光を位置・明るさ・距離減衰・向きに応じて合成 |
 
 照明の変化をその描画で反映するには、親を **Direct Lights**、**Rotation Speed = 0** にし、子の **Use GPU Light Direction** をオンにします。補間を残したい場合は Rotation Speed を正の値にします。マテリアルや Custom ノードの変更は不要です。
 
@@ -91,7 +91,7 @@ Skeletal Mesh
 
 | 設定 | 初期値 | 動作 |
 |---|---|---|
-| Light Source | TLV | TLV または Direct Lights |
+| Light Source | Direct Lights | Direct Lights または TLV |
 | Sky Light Weight | 1 | TLV 選択時の Sky Light の方向成分に掛ける倍率。0 で TLV だけを使用 |
 | Rotation Speed | 10 | 毎秒の追従率。0 で方向が明確な光に即時回転。初めて有効な方向を受け取ったときは補間を省略 |
 | Min Elevation | −90° | 光源の最低仰角。初期状態では制限なし。15° にすると水平光でも影を下向きに投影 |

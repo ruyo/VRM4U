@@ -28,7 +28,7 @@ public:
 
 	/** Direct Lights can drive GPU MeshShadow in the same frame. It ignores occlusion and sky lighting. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction")
-	EVrmLightDirectionSource LightSource = EVrmLightDirectionSource::TLV;
+	EVrmLightDirectionSource LightSource = EVrmLightDirectionSource::DirectLights;
 
 	/** Multiplier on the directional part of the Sky Light. Zero uses only local TLV lighting. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Light Direction", meta=(ClampMin="0", EditCondition="LightSource == EVrmLightDirectionSource::TLV"))
