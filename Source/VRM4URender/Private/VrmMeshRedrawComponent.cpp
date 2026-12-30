@@ -35,6 +35,13 @@ USkinnedMeshComponent* UVrmMeshRedrawComponent::GetSourceMesh() const
 	return nullptr;
 }
 
+USkinnedMeshComponent* UVrmMeshRedrawComponent::GetReadySourceMesh() const
+{
+	USkinnedMeshComponent* Source = GetSourceMesh();
+	const USkinnedAsset* Asset = Source ? Source->GetSkinnedAsset() : nullptr;
+	return Asset && !Asset->IsCompiling() ? Source : nullptr;
+}
+
 void UVrmMeshRedrawComponent::OnRegister()
 {
 	Super::OnRegister();
@@ -111,7 +118,12 @@ void UVrmMeshRedrawComponent::SetSlotFilter(const TArray<FName>& Included, const
 	if (MaterialSlots == Included && ExcludeSlots == Excluded) return;
 	MaterialSlots = Included;
 	ExcludeSlots = Excluded;
-	RefreshRedraw();
+	RefreshSlotFilter();
+}
+
+void UVrmMeshRedrawComponent::RefreshSlotFilter()
+{
+	MarkRenderStateDirty();
 }
 
 bool UVrmMeshRedrawComponent::IsVrmNone(const UMaterialInterface* Material)
@@ -127,21 +139,37 @@ bool UVrmMeshRedrawComponent::IsSlotEnabled(int32 Slot, FName Name) const
 	return (MaterialSlots.IsEmpty() || MaterialSlots.Contains(Name)) && !ExcludeSlots.Contains(Name);
 }
 
+bool UVrmMeshRedrawComponent::ShouldDrawSlot(int32 Slot, FName Name, UMaterialInterface* SourceMaterial, UMaterialInterface* Material) const
+{
+	return Material && IsSlotEnabled(Slot, Name) && !IsVrmNone(Material) &&
+		(SourceMaterial == Material || !IsVrmNone(SourceMaterial));
+}
+
 int32 UVrmMeshRedrawComponent::GetNumMaterials() const
 {
-	const USkinnedMeshComponent* Source = GetSourceMesh();
-	return Source && Source->GetSkinnedAsset() && !Source->GetSkinnedAsset()->IsCompiling()
-		? Source->GetNumMaterials() : 0;
+	const USkinnedMeshComponent* Source = GetReadySourceMesh();
+	return Source ? Source->GetNumMaterials() : 0;
 }
 
 UMaterialInterface* UVrmMeshRedrawComponent::GetMaterial(int32 ElementIndex) const
 {
-	if (ElementIndex < 0 || ElementIndex >= GetNumMaterials()) return nullptr;
-	if (UMaterialInterface* Override = Super::GetMaterial(ElementIndex)) return Override;
+	const USkinnedMeshComponent* Source = GetReadySourceMesh();
+	if (!Source || ElementIndex < 0 || ElementIndex >= Source->GetNumMaterials()) return nullptr;
+	return ResolveMaterial(ElementIndex, MaterialMode == EVrmMeshRedrawMaterialMode::Parent ? Source->GetMaterial(ElementIndex) : nullptr);
+}
+
+UMaterialInterface* UVrmMeshRedrawComponent::ResolveMaterial(int32 Slot, UMaterialInterface* SourceMaterial) const
+{
+	if (UMaterialInterface* Override = Super::GetMaterial(Slot)) return Override;
+	return GetSlotDefault(Slot, SourceMaterial);
+}
+
+UMaterialInterface* UVrmMeshRedrawComponent::GetSlotDefault(int32 Slot, UMaterialInterface* SourceMaterial) const
+{
 	switch (MaterialMode)
 	{
 	case EVrmMeshRedrawMaterialMode::Parent:
-		return GetSourceMesh()->GetMaterial(ElementIndex);
+		return SourceMaterial;
 	case EVrmMeshRedrawMaterialMode::Common:
 		return CommonMaterial;
 	default:
@@ -151,12 +179,14 @@ UMaterialInterface* UVrmMeshRedrawComponent::GetMaterial(int32 ElementIndex) con
 
 int32 UVrmMeshRedrawComponent::GetMaterialIndex(FName MaterialSlotName) const
 {
-	return GetNumMaterials() ? GetSourceMesh()->GetMaterialIndex(MaterialSlotName) : INDEX_NONE;
+	const USkinnedMeshComponent* Source = GetReadySourceMesh();
+	return Source ? Source->GetMaterialIndex(MaterialSlotName) : INDEX_NONE;
 }
 
 TArray<FName> UVrmMeshRedrawComponent::GetMaterialSlotNames() const
 {
-	return GetNumMaterials() ? GetSourceMesh()->GetMaterialSlotNames() : TArray<FName>();
+	const USkinnedMeshComponent* Source = GetReadySourceMesh();
+	return Source ? Source->GetMaterialSlotNames() : TArray<FName>();
 }
 
 bool UVrmMeshRedrawComponent::IsMaterialSlotNameValid(FName MaterialSlotName) const

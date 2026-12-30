@@ -68,13 +68,20 @@ public:
 
 	virtual void RefreshRedraw() override;
 	virtual bool IsSlotEnabled(int32 Slot, FName Name) const override;
-	virtual UMaterialInterface* GetMaterial(int32 ElementIndex) const override;
+	virtual void SetMaterial(int32 ElementIndex, UMaterialInterface* Material) override;
 
 protected:
+	virtual UMaterialInterface* GetSlotDefault(int32 Slot, UMaterialInterface* SourceMaterial) const override;
+	virtual void RefreshSlotFilter() override;
+	virtual void SyncSource(UWorld* World) override;
 	virtual void OnUnregister() override;
 
 private:
+	void UpdateOutlineInstances(bool bReloadParameters = false);
+	void ApplyStyle(UMaterialInstanceDynamic& Instance) const;
 	void UpdateStyle();
+	bool bSkippedOverrides = false;
+	bool bInstancesShared = false;
 
 	// Keep this cook reference soft. VRM4URender loads before editor import modules.
 	UPROPERTY()

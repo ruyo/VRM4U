@@ -22,6 +22,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Tests/AutomationEditorCommon.h"
 #include "TextureResource.h"
+#include "UObject/UObjectHash.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVrmMeshRedrawTest, "VRM4U.Render.MeshRedraw",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -266,6 +267,58 @@ bool FVrmMeshRedrawTest::RunTest(const FString&)
 		TestEqual(TEXT("Override imported style"), Styled->K2_GetScalarParameterValue(TEXT("mtoon_OutlineWidth")), 0.75f);
 	}
 	Outline->UseBuiltinOutline();
+	auto CountOutlineMIDs = [Outline]()
+	{
+		TArray<UObject*> Objects;
+		GetObjectsWithOuter(Outline, Objects, EGetObjectsFlags::None);
+		int32 Count = 0;
+		for (UObject* Object : Objects)
+		{
+			if (Object->IsA<UMaterialInstanceDynamic>()) ++Count;
+		}
+		return Count;
+	};
+	UMaterialInterface* First = Outline->GetMaterial(0);
+	if (!TestNotNull(TEXT("First per-slot outline"), First)) return false;
+	const int32 BeforeRefresh = CountOutlineMIDs();
+	Outline->RefreshRedraw();
+	TestTrue(TEXT("Explicit refresh reuses compatible MIDs"), Outline->GetMaterial(0) == First);
+	TestEqual(TEXT("Explicit refresh creates no extra MIDs"), CountOutlineMIDs(), BeforeRefresh);
+	if (Slots.Num() > 1)
+	{
+		const int32 Before = CountOutlineMIDs();
+		Outline->SetNoOutlineList({Slots.Num() - 1});
+		TestTrue(TEXT("Index filter preserves other MIDs"), Outline->GetMaterial(0) == First);
+		TestNull(TEXT("Index filter drops the excluded MID"), Outline->GetMaterial(Slots.Num() - 1));
+		TestEqual(TEXT("Exclusion creates no MIDs"), CountOutlineMIDs(), Before);
+		Outline->SetNoOutlineList({});
+		TestEqual(TEXT("Restoring one slot creates one MID"), CountOutlineMIDs(), Before + 1);
+	}
+	Outline->SetSlotFilter({Slots[0]}, {});
+	TestTrue(TEXT("Name filter preserves the enabled MID"), Outline->GetMaterial(0) == First);
+	Outline->SetMaterial(0, Default);
+	Outline->SetNoOutlineList({0});
+	const int32 WithOverride = CountOutlineMIDs();
+	Outline->SetNoOutlineList({});
+	TestTrue(TEXT("Override wins after filter changes"), Outline->GetMaterial(0) == Default);
+	TestEqual(TEXT("Overridden slot creates no MID"), CountOutlineMIDs(), WithOverride);
+	Outline->SetMaterial(0, nullptr);
+	TestEqual(TEXT("Removing override creates the missing MID"), CountOutlineMIDs(), WithOverride + 1);
+	TestNotNull(TEXT("Clearing override restores automatic outline"), Cast<UMaterialInstanceDynamic>(Outline->GetMaterial(0)));
+	Outline->SetMaterial(0, Default);
+	Outline->EmptyOverrideMaterials();
+	World->SendAllEndOfFrameUpdates();
+	TestNotNull(TEXT("Bulk clear restores automatic outline"), Cast<UMaterialInstanceDynamic>(Outline->GetMaterial(0)));
+	Outline->SetSlotFilter({}, {});
+	if (Slots.Num() > 1)
+	{
+		Outline->SetMaterial(0, Default);
+		Outline->EmptyOverrideMaterials();
+		Outline->SetMaterial(1, Default);
+		TestNotNull(TEXT("Same-frame reassignment restores cleared slot"), Cast<UMaterialInstanceDynamic>(Outline->GetMaterial(0)));
+		TestTrue(TEXT("New override remains active"), Outline->GetMaterial(1) == Default);
+		Outline->SetMaterial(1, nullptr);
+	}
 	Outline->SetUseSameMaterial(true);
 	Outline->SetOutlineWidth(2.f);
 	Outline->SetOutlineColor(FLinearColor::Red);
@@ -274,6 +327,17 @@ bool FVrmMeshRedrawTest::RunTest(const FString&)
 	auto* Common = Cast<UMaterialInstanceDynamic>(Outline->GetMaterial(0));
 	if (!TestNotNull(TEXT("Common outline MID"), Common)) return false;
 	TestTrue(TEXT("Share common outline"), Outline->GetMaterial(Slots.Num() - 1) == Common);
+	Common->SetScalarParameterValue(TEXT("mtoon_OutlineWidth"), 7.f);
+	Outline->RefreshRedraw();
+	TestTrue(TEXT("Refresh preserves shared MID identity"), Outline->GetMaterial(0) == Common);
+	TestEqual(TEXT("Refresh reapplies the configured width"), Common->K2_GetScalarParameterValue(TEXT("mtoon_OutlineWidth")), 2.f);
+	if (Slots.Num() > 1)
+	{
+		Outline->SetNoOutlineList({0});
+		TestTrue(TEXT("Shared MID survives excluding first slot"), Outline->GetMaterial(Slots.Num() - 1) == Common);
+		Outline->SetNoOutlineList({});
+		TestTrue(TEXT("Restored slot reuses the shared MID"), Outline->GetMaterial(0) == Common);
+	}
 	TestEqual(TEXT("Width on MID"), Common->K2_GetScalarParameterValue(TEXT("mtoon_OutlineWidth")), 2.f);
 	TestTrue(TEXT("Color on MID"), Common->K2_GetVectorParameterValue(TEXT("mtoon_OutlineColor")).Equals(FLinearColor::Red));
 	TestEqual(TEXT("Fade on MID"), Common->K2_GetScalarParameterValue(TEXT("OutlineFadeDistance")), 2500.f);
@@ -338,6 +402,12 @@ bool FVrmMeshRedrawTest::RunTest(const FString&)
 	TestTrue(TEXT("Reparent under an empty pivot"), Redraw->AttachToComponent(Pivot, FAttachmentTransformRules::KeepWorldTransform));
 	World->SendAllEndOfFrameUpdates();
 	TestTrue(TEXT("Empty pivot preserves source bounds"), Pivot->GetBounds().SphereRadius == 0 && MatchesParent(Redraw));
+
+	Pivot->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+	TestEqual(TEXT("Detached pivot immediately loses its source"), Redraw->GetNumMaterials(), 0);
+	TestNull(TEXT("Detached pivot has no material"), Redraw->GetMaterial(0));
+	Pivot->AttachToComponent(Parent, FAttachmentTransformRules::KeepWorldTransform);
+	TestTrue(TEXT("Reattached pivot immediately resolves its source"), Redraw->GetSourceMesh() == Parent && Redraw->GetMaterial(0) == Default);
 
 	const auto PreviousBounds = Parent->GetBounds();
 	// Force a fresh skeletal bounds calculation without moving the component.

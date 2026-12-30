@@ -72,12 +72,17 @@ public:
 
 protected:
 	static bool IsVrmNone(const UMaterialInterface* Material);
+	USkinnedMeshComponent* GetReadySourceMesh() const;
+	UMaterialInterface* ResolveMaterial(int32 Slot, UMaterialInterface* SourceMaterial) const;
+	virtual UMaterialInterface* GetSlotDefault(int32 Slot, UMaterialInterface* SourceMaterial) const;
+	bool ShouldDrawSlot(int32 Slot, FName Name, UMaterialInterface* SourceMaterial, UMaterialInterface* Material) const;
+	virtual void RefreshSlotFilter();
+	virtual void SyncSource(UWorld* World);
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
 	virtual void OnAttachmentChanged() override;
 
 private:
-	void SyncSource(UWorld* World);
 	TWeakObjectPtr<USkinnedMeshComponent> LastSource;
 	TWeakObjectPtr<USkinnedAsset> LastAsset;
 	bool bWaitingForAsset = false;

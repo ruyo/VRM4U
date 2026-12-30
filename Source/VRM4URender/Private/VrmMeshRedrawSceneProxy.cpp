@@ -168,9 +168,9 @@ private:
 FPrimitiveSceneProxy* UVrmMeshRedrawComponent::CreateSceneProxy()
 {
 #if !UE_VERSION_OLDER_THAN(5, 8, 0)
-	USkinnedMeshComponent* Source = GetSourceMesh();
+	USkinnedMeshComponent* Source = GetReadySourceMesh();
 	if (Source && (Source->IsA<USkeletalMeshComponent>() || Source->IsA<UPoseableMeshComponent>()) &&
-		GetNumMaterials() > 0 && Source->GetSkeletalMeshRenderData())
+		Source->GetNumMaterials() > 0 && Source->GetSkeletalMeshRenderData())
 	{
 		const auto& Slots = Source->GetSkinnedAsset()->GetMaterials();
 		TArray<UMaterialInterface*, TInlineAllocator<16>> DrawMaterials;
@@ -178,9 +178,9 @@ FPrimitiveSceneProxy* UVrmMeshRedrawComponent::CreateSceneProxy()
 		bool bHasDraw = false;
 		for (int32 Slot = 0; Slot < Slots.Num(); ++Slot)
 		{
-			if (!IsSlotEnabled(Slot, Slots[Slot].MaterialSlotName)) continue;
-			UMaterialInterface* Material = GetMaterial(Slot);
-			if (!Material || IsVrmNone(Material) || IsVrmNone(Source->GetMaterial(Slot))) continue;
+			UMaterialInterface* SourceMaterial = Source->GetMaterial(Slot);
+			UMaterialInterface* Material = ResolveMaterial(Slot, SourceMaterial);
+			if (!ShouldDrawSlot(Slot, Slots[Slot].MaterialSlotName, SourceMaterial, Material)) continue;
 			DrawMaterials[Slot] = Material;
 			bHasDraw = true;
 		}

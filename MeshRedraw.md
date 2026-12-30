@@ -32,6 +32,10 @@ Parent で親と同じ MID を参照するとパラメータの変更も共有�
 
 親と子のいずれかに `M_VrmNone` またはその MI・MID を割り当てた箇所は、Redraw と Outline の追加描画から除外します。モードや個別指定を解決した結果が None の箇所も同様です。描画対象が全スロットからなくなると追加の SceneProxy は作られません。元のメッシュやアセットには変更を加えません。
 
+**Set Slot Filter** や **Set No Outline List** で対象を変更しても、引き続き使う輪郭の MID は維持されます。個別にマテリアルを指定したスロットには自動 MID を作りません。個別指定を解除すると、そのスロットの輪郭が再び有効になります（除外中と Overrides Only を除く）。
+
+**Refresh Redraw** では、親マテリアルと共有方式が同じ MID を再利用し、元のマテリアルのパラメーター、深度オフセット、輪郭の設定を適用し直します。自動生成した MID を直接編集した値はリセットされます。
+
 ## ライトチャンネル
 
 Redraw と Outline にはそれぞれ **Lighting → Lighting Channels** があり、Blueprint の **Set Lighting Channels** からも変更できます。親と子に別々のチャンネルを設定し、対象ライトのチャンネルを合わせます。Unlit の場合は照明による変化がありません。半透明のチャンネル指定にはフォワードライティングが必要です。
@@ -61,5 +65,7 @@ Redraw と Outline にはそれぞれ **Lighting → Lighting Channels** があ�
 | フレーム末の更新と描画への反映 | `Engine/Private/LevelTick.cpp`、`Engine/Private/Components/PrimitiveComponent.cpp` |
 | スキンメッシュの Bounds のキャッシュと再計算 | `Engine/Classes/Components/SkinnedMeshComponent.h`、`Engine/Private/Components/SkinnedMeshComponent.cpp`、`Engine/Private/Components/SkeletalMeshComponent.cpp` |
 | 描画先とステンシルの設定 | `Engine/Classes/Components/PrimitiveComponent.h`、`Renderer/Private/CustomDepthRendering.cpp`、`Renderer/Private/SceneVisibility.cpp` |
+| Override の個別設定と一括解除 | `Engine/Classes/Components/MeshComponent.h`、`Engine/Private/Components/MeshComponent.cpp` |
+| 自動テストでの MID の生成数確認 | `CoreUObject/Public/UObject/UObjectHash.h` |
 | ライトチャンネルの適用 | `Engine/Private/Components/PrimitiveComponent.cpp`、`Engine/Private/PrimitiveSceneProxy.cpp`、`Engine/Classes/Engine/EngineTypes.h` |
 | 輪郭用 MID の生成・パラメータ転送 | `Engine/Public/Materials/MaterialInterface.h`、`Engine/Public/Materials/MaterialInstanceDynamic.h`、`Engine/Private/Materials/MaterialInstanceDynamic.cpp` |
