@@ -88,7 +88,7 @@ void UVrmMeshRedrawComponent::SyncSource(UWorld* World)
 	const USceneComponent* Parent = GetAttachParent();
 	const USceneComponent* BoundsSource = bUseAttachParentBound && Parent && Parent->GetBounds().SphereRadius > 0
 		? Parent : Source;
-	if (BoundsSource && BoundsSource->GetBounds() != GetBounds())
+	if (BoundsSource && AdjustRedrawBounds(BoundsSource->GetBounds()) != GetBounds())
 	{
 		MarkRenderTransformDirty();
 	}
@@ -203,13 +203,18 @@ FMatrix UVrmMeshRedrawComponent::GetRenderMatrix() const
 void UVrmMeshRedrawComponent::UpdateBounds()
 {
 	Super::UpdateBounds();
-	// A plain scene component used as a grouping pivot has no spatial extent.
-	if (bUseAttachParentBound && GetAttachParent() && GetBounds().SphereRadius == 0)
+	// UE copies the attach parent's world bounds directly, bypassing CalcBounds.
+	if (bUseAttachParentBound && GetAttachParent())
 	{
-		if (const USkinnedMeshComponent* Source = GetSourceMesh())
+		// A plain scene component used as a grouping pivot has no spatial extent.
+		if (GetBounds().SphereRadius == 0)
 		{
-			Bounds = Source->GetBounds();
+			if (const USkinnedMeshComponent* Source = GetSourceMesh())
+			{
+				Bounds = Source->GetBounds();
+			}
 		}
+		Bounds = AdjustRedrawBounds(GetBounds());
 	}
 }
 
@@ -217,6 +222,7 @@ FBoxSphereBounds UVrmMeshRedrawComponent::CalcBounds(const FTransform& LocalToWo
 {
 	const USkinnedMeshComponent* Source = GetSourceMesh();
 	if (!Source) return Super::CalcBounds(LocalToWorld);
-	if (LocalToWorld.Equals(GetComponentTransform())) return Source->GetBounds();
-	return Source->GetBounds().TransformBy(GetComponentTransform().ToInverseMatrixWithScale() * LocalToWorld.ToMatrixWithScale());
+	const FBoxSphereBounds WorldBounds = AdjustRedrawBounds(Source->GetBounds());
+	if (LocalToWorld.Equals(GetComponentTransform())) return WorldBounds;
+	return WorldBounds.TransformBy(GetComponentTransform().ToInverseMatrixWithScale() * LocalToWorld.ToMatrixWithScale());
 }

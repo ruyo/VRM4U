@@ -71,6 +71,13 @@ public:
 	virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override;
 
 protected:
+	/** Called after slot resolution and filtering. DrawMaterials is valid only during this call. */
+	virtual FPrimitiveSceneProxy* CreateRedrawProxy(const USkinnedMeshComponent& Source,
+		TConstArrayView<UMaterialInterface*> DrawMaterials) const;
+
+	/** Apply the same world-space adjustment when computing bounds and checking for source changes. */
+	virtual FBoxSphereBounds AdjustRedrawBounds(const FBoxSphereBounds& SourceBounds) const { return SourceBounds; }
+
 	static bool IsVrmNone(const UMaterialInterface* Material);
 	USkinnedMeshComponent* GetReadySourceMesh() const;
 	UMaterialInterface* ResolveMaterial(int32 Slot, UMaterialInterface* SourceMaterial) const;
