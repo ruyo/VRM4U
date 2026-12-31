@@ -1,0 +1,21 @@
+// Both the expanded compute path and compact vertex factory must use the
+// same profile, down to the offset of the root below the skinned surface.
+float3 VrmFurUnit(float3 v)
+{
+	return v*rsqrt(max(1e-15,dot(v,v)));
+}
+
+void VrmFurSection(float3 root, float len, float width, float3 axis,
+	float3 bend, float3 n, float z, float spread,
+	out float3 center, out float halfWidth, out float3 normal)
+{
+	halfWidth=width*(1-.72*z*z)*(1+spread*(1-z)*(1-z));
+	float3 dir=VrmFurUnit(axis+z*bend);
+	center=root+len*(dir*z-.025*n);
+	normal=VrmFurUnit(n+dir*z*.06);
+}
+
+float3 VrmFurTangent(float3 grain, float3 normal)
+{
+	return VrmFurUnit(grain-normal*dot(normal,grain));
+}

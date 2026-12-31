@@ -27,6 +27,8 @@ public class VRM4UEditor : ModuleRules
 				//"ControlRigEditor",
 
 				"VRM4U",
+				"VRM4URender",
+				"PropertyEditor",
 			});
 
 		PrivateIncludePathModuleNames.AddRange(

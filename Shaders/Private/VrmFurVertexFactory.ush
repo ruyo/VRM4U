@@ -1,0 +1,63 @@
+// VRM4U Fin Fur. Supply local-space attributes before the engine's standard
+// GPU Scene, stereo, world-transform and material interpolation code runs.
+// Only ATTRIBUTE0 is a physical stream. The rest are reconstructed here.
+#undef MANUAL_VERTEX_FETCH
+#define MANUAL_VERTEX_FETCH 0
+#define GetVertexFactoryIntermediates VrmLocalIntermediates
+#include "/Engine/Private/LocalVertexFactory.ush"
+#undef GetVertexFactoryIntermediates
+
+#include "/VRM4UShaders/Private/VrmFurShape.ush"
+
+// Both frames use the same static vertex-pair address. Only read the
+// two position records for the previous frame, never its shading basis.
+float3 VrmFurPosition(uint first, uint pairOffset, bool right)
+{
+	float4 side=LocalVF.VertexFetch_PackedTangentsBuffer[first];
+	float4 center=LocalVF.VertexFetch_PackedTangentsBuffer[first+pairOffset];
+	return center.xyz+side.xyz*(right ? center.w : -center.w);
+}
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(inout FVertexFactoryInput Input)
+{
+	// Indexed draws use a zero base vertex. Derive the state address without
+	// waiting for the surface UV fetch. Each preceding pair consumes one record
+	// and every preceding ribbon consumes one extra side record.
+	uint key=uint(Input.Position.x);
+	uint ribbon=key>>3;
+	uint row=key&7u;
+	bool right=(Input.VertexId&1u)!=0;
+	uint pairOffset=row+1;
+	uint first=ribbon+(Input.VertexId>>1)-row;
+	float2 data=LocalVF.VertexFetch_TexCoordBuffer[2*ribbon+1];
+	float2 coord=float2(right ? 1 : 0,float(row)*data.y);
+	uint3 base=uint3(LocalVF.VertexFetch_PackedTangentsBuffer[0].xyz)+first;
+	float3 p=VrmFurPosition(base.x,pairOffset,right);
+	float4 n=LocalVF.VertexFetch_PackedTangentsBuffer[base.z+pairOffset];
+	float4 grain=LocalVF.VertexFetch_PackedTangentsBuffer[base.z];
+	float3 t=VrmFurTangent(grain.xyz,n.xyz);
+	Input.Position=float4(p,1);
+	Input.TangentX=t;
+	Input.TangentZ=float4(n.xyz,1);
+	Input.Color=1;
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
+	Input.TexCoords0=float4(LocalVF.VertexFetch_TexCoordBuffer[2*ribbon],coord);
+#elif NUM_MATERIAL_TEXCOORDS_VERTEX == 1
+	Input.TexCoords0=LocalVF.VertexFetch_TexCoordBuffer[2*ribbon];
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+	float3 delta=VrmFurPosition(base.y,pairOffset,right)-p;
+	#if NUM_MATERIAL_TEXCOORDS_VERTEX == 3
+		Input.TexCoords1=float2(data.x,delta.x);
+	#else
+		Input.TexCoords1=float4(data.x,delta);
+	#endif
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 4
+	Input.TexCoords2=0;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+	Input.TexCoords3=0;
+#endif
+	return VrmLocalIntermediates(Input);
+}

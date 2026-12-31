@@ -1,0 +1,299 @@
+// VRM4U Fin Fur. One persistent, area-weighted sample per ribbon.
+#include "/Engine/Public/Platform.ush"
+#include "/VRM4UShaders/Private/VrmFurShape.ush"
+
+#ifndef FUR_COMPACT
+#define FUR_COMPACT 0
+#endif
+
+Buffer<float> Rest;
+Buffer<float> Skinned;
+Buffer<float> Areas;
+RWBuffer<float4> RootOutput;
+Buffer<float4> Roots;
+Buffer<uint> SourceIndices;
+Buffer<float4> Basis;
+Buffer<float2> UVs;
+uint FirstIndex;
+uint TriCount;
+uint UVCount;
+uint FinCount;
+uint StateOffset;
+RWBuffer<float4> RibbonState;
+uint GuardCount;
+// Additional root width, undercoat length, undercoat width, undercoat motion.
+float4 Coat;
+uint Segments;
+uint Flags;
+RWBuffer<float> Distribution;
+RWBuffer<float> Positions;
+RWBuffer<float4> Tangents;
+RWBuffer<float> Coords;
+RWStructuredBuffer<float4> History;
+float4 Shape;
+float4 Spring;
+float4 Wind;
+float4 Clock;
+float3 Eye;
+float3 Gravity;
+float3 Flow;
+float4x4 LocalMotion;
+Texture2D Coverage;
+float MaxArea;
+Texture2D LengthMap;
+Texture2D DirectionMap;
+SamplerState MapSampler;
+
+uint3 Tri(uint i)
+{
+	uint k = FirstIndex + 3*i;
+	return uint3(SourceIndices[k], SourceIndices[k+1], SourceIndices[k+2]);
+}
+float3 BindPos(uint i) { return float3(Rest[i*3],Rest[i*3+1],Rest[i*3+2]); }
+float3 Skin(uint i) { return float3(Skinned[i*3],Skinned[i*3+1],Skinned[i*3+2]); }
+float Random(uint x)
+{
+	x ^= x >> 16; x *= 0x7feb352du;
+	x ^= x >> 15; x *= 0x846ca68bu;
+	x ^= x >> 16;
+	return (x >> 8) * (1.0/16777216.0);
+}
+
+// Build one CDF per section on creation/LOD change. No per-frame resampling.
+// Ping-pong preserves the addition order without a read/write barrier per step.
+groupshared float Scan[2][64];
+[numthreads(64,1,1)]
+void BuildAreas(uint lane : SV_GroupIndex)
+{
+	float total=0;
+	for(uint j=0; j<TriCount; j+=64)
+	{
+		uint3 t=Tri(min(j+lane,TriCount-1));
+		float3 a=BindPos(t.x);
+		float v=length(cross(BindPos(t.y)-a,BindPos(t.z)-a));
+		float2 uv=(UVs[t.x*UVCount]+UVs[t.y*UVCount]+UVs[t.z*UVCount])/3;
+		v=min(v,MaxArea)*Coverage.SampleLevel(MapSampler,uv,0).r;
+		Scan[0][lane]=v;
+		uint bank=0;
+		GroupMemoryBarrierWithGroupSync();
+		[unroll] for(uint k=1;k<64;k*=2)
+		{
+			if(lane>=k) v+=Scan[bank][lane-k];
+			bank^=1;
+			Scan[bank][lane]=v;
+			GroupMemoryBarrierWithGroupSync();
+		}
+		if(j+lane<TriCount) Distribution[j+lane]=total+v;
+		total+=Scan[bank][63];
+		GroupMemoryBarrierWithGroupSync();
+	}
+}
+
+[numthreads(64,1,1)]
+void BuildRoots(uint3 tid : SV_DispatchThreadID)
+{
+	uint i=tid.x;
+	if(i>=FinCount) return;
+	// Stratify the two populations separately. Changing undercoat density must
+	// not move any guard hair, and coincident sample counts must not share roots.
+	bool inner=i>=GuardCount;
+	uint ribbon=inner ? i-GuardCount : i;
+	uint population=inner ? FinCount-GuardCount : GuardCount;
+	uint salt=inner ? 0x932f8d53u : 0u;
+	uint seed=ribbon*13+FirstIndex+salt;
+	float rnd=Random(seed+2);
+	float target=Areas[TriCount-1]*((ribbon+Random(seed+1))/population);
+	uint lo=0, hi=TriCount-1;
+	while(lo<hi)
+	{
+		uint mid=(lo+hi)>>1;
+		if(Areas[mid]<=target) lo=mid+1; else hi=mid;
+	}
+	uint3 t=Tri(lo);
+	// Scrambled low-discrepancy sequence in the bind triangle. Consecutive
+	// samples on large faces cover the area instead of forming little knots.
+	float2 sampleUV=frac(float2(Random(lo*2+17+salt),Random(lo*2+18+salt))+
+		float2((ribbon*0xc13fa9a9u)>>8,(ribbon*0x91e10da5u)>>8)*(1.0/16777216.0));
+	float r=sqrt(sampleUV.x), q=sampleUV.y;
+	float3 w=float3(1-r,r*(1-q),r*q);
+	float2 uv=UVs[t.x*UVCount]*w.x+UVs[t.y*UVCount]*w.y+UVs[t.z*UVCount]*w.z;
+	RootOutput[i]=float4(asfloat(lo),w);
+	if(Flags&12) RootOutput[FinCount+i]=float4(uv,rnd,0);
+	uint divisions=inner ? 1u : Segments;
+	uint start=inner ? GuardCount*2*(Segments+1)+ribbon*4 : ribbon*2*(Segments+1);
+#if FUR_COMPACT
+	Coords[i*4]=uv.x;
+	Coords[i*4+1]=uv.y;
+	Coords[i*4+2]=rnd;
+	Coords[i*4+3]=1.0/float(divisions);
+#endif
+	for(uint j=0;j<=divisions;j++)
+	{
+		for(uint edge=0;edge<2;edge++)
+		{
+#if FUR_COMPACT
+			// At most 393216 ribbons and 5 rows, exactly representable in FP32.
+			Positions[start+2*j+edge]=float((i<<3)|j);
+#else
+			uint v=(start+2*j+edge)*8;
+			Coords[v]=uv.x;
+			Coords[v+1]=uv.y;
+			Coords[v+2]=edge;
+			Coords[v+3]=float(j)/divisions;
+			Coords[v+4]=rnd;
+#endif
+		}
+	}
+}
+
+#ifndef FUR_UNDERCOAT
+#define FUR_UNDERCOAT 0
+#endif
+
+[numthreads(64,1,1)]
+void Generate(uint3 tid : SV_DispatchThreadID)
+{
+	const bool inner=FUR_UNDERCOAT!=0;
+	uint ribbon=tid.x;
+	if(ribbon>=(inner ? FinCount-GuardCount : GuardCount)) return;
+	uint i=inner ? GuardCount+ribbon : ribbon;
+	uint seed=ribbon*13+FirstIndex+(inner ? 0x932f8d53u : 0u);
+	float4 sampleData=Roots[i];
+	// Without a length or flow map the surface UV is only used by the material.
+	float4 surface=0;
+	[branch] if(Flags&12) surface=Roots[FinCount+i];
+	uint3 t=Tri(asuint(sampleData.x));
+	float3 w=sampleData.yzw;
+	float2 uv=surface.xy;
+	float rnd=(Flags&12) ? surface.z : Random(seed+2);
+	float3 a=Skin(t.x), b=Skin(t.y), c=Skin(t.z);
+	float3 root=a*w.x+b*w.y+c*w.z;
+	float3 n=0, tx=b-a;
+	[branch] if(Flags&2)
+	{
+		n=VrmFurUnit(Basis[t.x*2+1].xyz*w.x+Basis[t.y*2+1].xyz*w.y+Basis[t.z*2+1].xyz*w.z);
+		// Follow the skinned tangent when the whole surface rotates around its normal.
+		tx=Basis[t.x*2].xyz*w.x+Basis[t.y*2].xyz*w.y+Basis[t.z*2].xyz*w.z;
+	}
+	if(dot(n,n)<.5) n=VrmFurUnit(cross(c-a,b-a));
+	float3 x=VrmFurUnit(tx-n*dot(n,tx));
+	if(dot(x,x)<.5) x=VrmFurUnit(cross(n,abs(n.z)<.9 ? float3(0,0,1) : float3(0,1,0)));
+	float3 y=cross(n,x);
+	float theta=rnd*6.2831853;
+	float3 side=cos(theta)*x+sin(theta)*y;
+	float3 view=VrmFurUnit(Eye-root);
+	float3 face=VrmFurUnit(cross(n,view));
+	side=VrmFurUnit(lerp(side,dot(face,side)<0?-face:face,Shape.w*saturate(length(cross(n,view)))));
+	float3 flow=Flow;
+	if(Flags&4)
+	{
+		float2 f=DirectionMap.SampleLevel(MapSampler,uv,0).rg*2-1;
+		float2 ua=UVs[t.x*UVCount], ub=UVs[t.y*UVCount], uc=UVs[t.z*UVCount];
+		float2 d=ub-ua, e=uc-ua;
+		float det=sign(d.x*e.y-d.y*e.x);
+		flow+=det*(f.x*VrmFurUnit((b-a)*e.y-(c-a)*d.y)+f.y*VrmFurUnit((c-a)*d.x-(b-a)*e.x));
+	}
+	float scale=1;
+	[branch] if(Flags&8) scale=LengthMap.SampleLevel(MapSampler,uv,0).r;
+	float len=Shape.x*scale*lerp(1-Shape.z*.75,1-Shape.z*.25,Random(seed+5));
+	if(inner) len*=Coat.y;
+	float width=Shape.y*.245*lerp(1-Shape.z,1,Random(seed+6))*saturate(len*100);
+	if(inner) width*=Coat.z;
+	// Give neighboring hairs a shared nap, independent of the billboard correction.
+	float3 lay=Gravity-dot(Gravity,n)*n;
+	float3 jitter=x*(Random(seed+7)-.5)+y*(Random(seed+8)-.5);
+	float3 comb=flow+3.6*lay;
+	float3 axis=VrmFurUnit(n+comb+jitter*.23);
+	float3 across=cross(n,comb);
+	side=VrmFurUnit(side+across*(dot(side,across)<0?-1.4:1.4));
+	uint divisions=inner ? 1u : Segments;
+	uint start=inner ? GuardCount*2*(Segments+1)+ribbon*4 : ribbon*2*(Segments+1);
+	// Pack the three root velocity components into the free lanes. All state remains FP32.
+	uint k=i*3;
+	bool reset=(Flags&1)!=0;
+	float3 bend=0, vel=0, rootVel=0;
+	float dt=clamp(Clock.x,0,.1);
+	float3 acc=0;
+	if(!reset)
+	{
+		bend=mul(float4(History[k].xyz,0),LocalMotion).xyz;
+		vel=mul(float4(History[k+1].xyz,0),LocalMotion).xyz;
+		if(dt>.0001)
+		{
+			rootVel=(root-mul(float4(History[k+2].xyz,1),LocalMotion).xyz)/dt;
+			acc=(rootVel-mul(float4(float3(History[k].w,History[k+1].w,History[k+2].w),0),LocalMotion).xyz)/dt;
+		}
+	}
+	float phase=Clock.y*Clock.z*6.2831853+dot(root,float3(.07,.03,.1));
+	float response=inner ? Coat.w : 1;
+	float3 force=Gravity+response*Wind.xyz*(1+Clock.w*(sin(phase)+.35*sin(phase*2.1+theta)));
+	float3 goal=force-n*dot(force,n);
+	// Semi-implicit substeps keep stiff presets stable across varying frame rates.
+	uint steps=max(1u,(uint)ceil(dt*120));
+	float h=dt/steps;
+	float3 inertialForce=response*Spring.z*clamp(acc*.095,-520,520);
+	for(uint s=0;s<steps;s++)
+	{
+		vel+=h*(Spring.x*(goal-bend)-Spring.y*vel-inertialForce);
+		bend+=h*vel;
+		if(dot(bend,bend)>Spring.w*Spring.w)
+		{
+			float3 stop=VrmFurUnit(bend);
+			bend=stop*Spring.w;
+			vel-=stop*max(0,dot(stop,vel));
+		}
+	}
+	History[k]=float4(bend,rootVel.x);
+	History[k+1]=float4(vel,rootVel.y);
+	History[k+2]=float4(root,rootVel.z);
+
+	float3 grain=dot(comb,comb)<.001 ? x : comb;
+#if FUR_COMPACT
+	// Ping-pong exact, unquantized geometry. A reset aliases previous to
+	// current without touching uninitialized storage on the first draw.
+	uint stride=FinCount+GuardCount*(Segments+1)+(FinCount-GuardCount)*2;
+	uint base=1+StateOffset;
+	uint basis=1+2*stride;
+	if (i==0)
+	{
+		uint previous=reset ? base : 1+stride-StateOffset;
+		RibbonState[0]=float4(base,previous,basis,0);
+	}
+	uint first=i+start/2;
+	RibbonState[base+first]=float4(side,0);
+	RibbonState[basis+first]=float4(grain,0);
+#endif
+#if FUR_UNDERCOAT
+	[unroll]
+#endif
+	for(uint j=0;j<=divisions;j++)
+	{
+		float z=float(j)/divisions;
+		float3 center,normal;
+		float halfWidth;
+		VrmFurSection(root,len,width,axis,bend,n,z,Coat.x,center,halfWidth,normal);
+#if FUR_COMPACT
+		uint index=first+1+j;
+		RibbonState[base+index]=float4(center,halfWidth);
+		RibbonState[basis+index]=float4(normal,0);
+#else
+		float3 offset=side*halfWidth;
+		float3 tangent=VrmFurTangent(grain,normal);
+		for(uint edge=0;edge<2;edge++)
+		{
+			uint v=start+2*j+edge;
+			float3 p=center+(edge?offset:-offset);
+			float3 delta=0;
+			if(!reset) delta=float3(Positions[3*v],Positions[3*v+1],Positions[3*v+2])-p;
+			Positions[3*v]=p.x;
+			Positions[3*v+1]=p.y;
+			Positions[3*v+2]=p.z;
+			Tangents[2*v]=float4(tangent,1);
+			Tangents[2*v+1]=float4(normal,1);
+			Coords[8*v+5]=delta.x;
+			Coords[8*v+6]=delta.y;
+			Coords[8*v+7]=delta.z;
+		}
+#endif
+	}
+}
